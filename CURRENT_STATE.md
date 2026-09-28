@@ -2,13 +2,13 @@
 # Kifayat — LLM Token & Cost Optimization Engine
 
 ## Last Updated
-2026-09-28 00:15 IST
+2026-09-28 09:40 IST
 
 ## Current Phase
-Week 1 — Core engine + Dashboard COMPLETE & VERIFIED
+Week 1 — Validation & Debugging Pass COMPLETE (Ready for Week 2)
 
 ## Current Objective
-Model migration & rate-limit resilience complete. Evaluated `npm run eval` across 18 benchmark prompts with automatic 429 backoff retries: 18/18 succeeded cleanly (36.6% token savings, 76.6% cost savings, 77.2% quality score).
+Completed deep-dive validation pass. Fixed TIER_MODELS pricing keys, DB aggregate filtering of degraded baseline runs, containment scoring for single-word outputs, and Tier 3 badge UI labeling. Added unit test suite `scripts/test_validation.ts`.
 
 ## Overall Progress
 ~75% — All MVP components implemented and running. Needs real API key to produce real results.

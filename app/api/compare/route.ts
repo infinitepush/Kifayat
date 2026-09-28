@@ -24,10 +24,10 @@ import type { ByokContext } from "@/lib/engine/types";
 
 // Tier → model name (for cost calculation)
 const TIER_MODELS: Record<number, string> = {
-  0: "llama-3.1-8b-instant",
-  1: "llama-3.1-8b-instant",
+  0: "openai/gpt-oss-20b",
+  1: "openai/gpt-oss-20b",
   2: "gpt-4o-mini",
-  3: "llama-3.1-8b-instant",
+  3: "openai/gpt-oss-20b",
 };
 
 export async function POST(req: NextRequest) {
@@ -55,33 +55,43 @@ export async function POST(req: NextRequest) {
       runOptimizedPipeline(prompt, byok),
     ]);
 
+    const isNaiveFailed =
+      !naiveResult.answer ||
+      naiveResult.answer.includes("Failed to get naive baseline response");
+
     // Compute quality-preservation score
-    const qualityPreservation = await computeQualityPreservation(
-      optimizedResult.answer,
-      naiveResult.answer
-    );
+    const qualityPreservation = isNaiveFailed
+      ? 0
+      : await computeQualityPreservation(
+          optimizedResult.answer,
+          naiveResult.answer
+        );
 
     // Compute savings
     const naiveTotalTokens = naiveResult.tokensIn + naiveResult.tokensOut;
     const optimizedTotalTokens =
       optimizedResult.totalTokensIn + optimizedResult.totalTokensOut;
 
-    const tokenSavingsPct =
-      naiveTotalTokens > 0
+    const rawTokenSavingsPct =
+      !isNaiveFailed && naiveTotalTokens > 0
         ? ((naiveTotalTokens - optimizedTotalTokens) / naiveTotalTokens) * 100
         : 0;
 
-    const optimizedModel = TIER_MODELS[optimizedResult.tierUsed] ?? "llama-3.1-8b-instant";
+    const optimizedModel = TIER_MODELS[optimizedResult.tierUsed] ?? "openai/gpt-oss-20b";
     const optimizedCostUsd = estimateCostUsd(
       optimizedModel,
       optimizedResult.totalTokensIn,
       optimizedResult.totalTokensOut
     );
 
-    const costSavingsPct =
-      naiveResult.costUsd > 0
+    const rawCostSavingsPct =
+      !isNaiveFailed && naiveResult.costUsd > 0
         ? ((naiveResult.costUsd - optimizedCostUsd) / naiveResult.costUsd) * 100
         : 0;
+
+    const tokenSavingsPct = Math.max(0, rawTokenSavingsPct);
+    const costSavingsPct = Math.max(0, rawCostSavingsPct);
+    const isDegraded = optimizedResult.degraded || isNaiveFailed;
 
     // Persist run to database
     try {
@@ -102,7 +112,7 @@ export async function POST(req: NextRequest) {
           intentCategory: optimizedResult.intentCategory,
           wasDecomposed: optimizedResult.wasDecomposed,
           subtaskCount: optimizedResult.subtaskCount,
-          degraded: optimizedResult.degraded,
+          degraded: isDegraded,
           routingConfidence: optimizedResult.routingConfidence,
           qualityPreservation,
           tokenSavingsPct,

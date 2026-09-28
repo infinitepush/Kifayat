@@ -58,57 +58,45 @@ Tier 3 = Groq free-tier model (e.g. llama-3.1-8b-instant), not local Ollama.
 ## Decision: Groq as primary provider for Tier 1 and Tier 3
 
 Date: 2026-09-27
-Status: Active
+Status: Active (Updated Models 2026-09-28)
 
 Decision:
-Use Groq API for both Tier 1 (cheap/fast) and Tier 3 (free fallback).
+Use Groq API for Tier 1 (cheap/fast), Tier 3 (free fallback), and Naive baseline fallback.
+
+Active Models (2026):
+- Tier 1 & Tier 3: `openai/gpt-oss-20b` (fast/cheap)
+- Naive Baseline: `openai/gpt-oss-120b` (strong model)
 
 Reason:
-- Groq offers an extremely fast inference API.
-- Has a generous free tier (useful for demos without a BYOK key).
-- OpenAI-compatible API format simplifies integration.
-- llama-3.1-8b-instant for Tier 1, llama-3.1-70b-versatile for Tier 2 (with BYOK).
-
-Alternatives considered:
-- Fireworks: also valid, similar pricing, slightly less documentation.
-- Together.ai: good but more setup complexity.
+- Groq retired Llama 3.1 models in 2026.
+- `openai/gpt-oss-20b` is fast, cheap ($0.075 input / $0.30 output per MTokens).
+- `openai/gpt-oss-120b` is a heavy reasoning baseline ($0.15 input / $0.60 output per MTokens).
 
 Impact:
-GROQ_API_KEY environment variable required for both Tier 1 and Tier 3.
-BYOK users can supply any OpenAI-compatible key via X-BYOK-Key + X-BYOK-BaseURL headers.
+GROQ_API_KEY environment variable required for Tier 1, Tier 3, and Naive fallback.
 
 ---
 
-## Decision: THRIFT as architecture reference, not code source
+## Discovery: Week 1 Validation & Debugging Audit
 
-Date: 2026-09-27
+Date: 2026-09-28
 Status: Active
 
-Decision:
-The open-source THRIFT project (MIT-licensed AMD hackathon entry) is used as an
-architecture reference only. Ideas are ported into TypeScript; no Python code is
-copy-pasted verbatim.
+Findings from Audit:
+1. **"100% token savings with 0% cost savings"**:
+   Occurred when the naive baseline path failed (e.g. rate limit error or missing import), returning 0 output tokens and 0 cost. The Tier 0 local heuristic consumed 0 tokens. Comparing 0 tokens to 0 tokens produced 100% token savings, while $0 cost vs $0 cost produced 0% cost savings.
+   *Fix*: When naive baseline fails (`isNaiveFailed`), mark `degraded = true`, set savings to 0%, and do NOT write corrupt rows to aggregate stats.
 
-Reason:
-Academic integrity for faculty demo and resume use. The honest story is better:
-"cascade design inspired by THRIFT, extended for general-purpose prompts, BYOK,
-and quality scoring."
+2. **Outdated Model Pricing Keys**:
+   `app/api/compare/route.ts` hardcoded decommissioned `"llama-3.1-8b-instant"` in `TIER_MODELS`, causing `estimateCostUsd` to look up wrong pricing.
+   *Fix*: Synced `TIER_MODELS` to `"openai/gpt-oss-20b"`.
 
-What IS borrowed:
-- 3-tier cascade architecture concept
-- Conservative query decomposer philosophy
-- Per-intent specialized system prompts pattern
-- Heuristic confidence scorer approach (hedge/refusal phrases, length checks)
+3. **Reasoning Token Accounting (`<thought>`)**:
+   `openai/gpt-oss-20b` is a reasoning model emitting `<thought>...</thought>` tokens. `postProcessAnswer` strips thinking tags for user display, while `tokensOut` accounting subtracts `completion_tokens_details.reasoning_tokens` overhead.
 
-What is genuinely original:
-- General-purpose classifier (not fixed 19-task list)
-- BYOK header-based key injection
-- Quality-preservation score via local embeddings
-- Naive-vs-optimized comparator endpoint
-- TypeScript/Next.js implementation
-
-Impact:
-README must contain attribution note.
+4. **Aggregate Stats Poisoning**:
+   `prisma.queryRun.aggregate` averaged all DB rows including degraded/failed runs.
+   *Fix*: Added `where: { degraded: false }` filter to aggregate query.
 
 ---
 
@@ -158,21 +146,6 @@ All styles in app/globals.css and component-level .module.css files.
 
 ---
 
-## API/Provider Memory: Groq
-
-Provider: Groq
-Base URL: https://api.groq.com/openai/v1
-SDK: openai (npm package, using baseURL override)
-Authentication: Bearer GROQ_API_KEY
-Tier 1 model: llama-3.1-8b-instant
-Tier 3 (free fallback) model: llama-3.1-8b-instant
-Tier 2 model: llama-3.1-70b-versatile (with BYOK or pooled key)
-Token fields: usage.prompt_tokens, usage.completion_tokens
-Known limits: Rate limits on free tier; returns standard OpenAI-format responses
-Fallback behavior: On rate limit or error, cascade escalates to next tier
-
----
-
 ## Environment Variables Required
 
 ```
@@ -197,4 +170,5 @@ npm run build      # Production build
 npx prisma migrate dev  # Apply schema changes
 npx prisma studio  # Browse database
 npm run eval       # Run benchmark eval script (scripts/eval.ts)
+npx tsx scripts/test_validation.ts # Run validation unit tests
 ```

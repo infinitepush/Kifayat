@@ -47,8 +47,11 @@ export async function GET(req: NextRequest) {
       prisma.queryRun.count(),
     ]);
 
-    // Aggregate stats for the dashboard
+    // Aggregate stats for the dashboard (only count valid, non-degraded runs)
     const stats = await prisma.queryRun.aggregate({
+      where: {
+        degraded: false,
+      },
       _avg: {
         tokenSavingsPct: true,
         costSavingsPct: true,

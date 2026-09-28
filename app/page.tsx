@@ -65,14 +65,14 @@ const TIER_LABELS: Record<number, string> = {
   0: "Tier 0 · Heuristic",
   1: "Tier 1 · Cheap",
   2: "Tier 2 · Strong",
-  3: "Tier 3 · Fallback",
+  3: "Tier 3 · Standard",
 };
 
 const TIER_BADGE_CLASS: Record<number, string> = {
   0: "badge badge--cyan",
   1: "badge badge--green",
   2: "badge badge--amber",
-  3: "badge badge--red",
+  3: "badge badge--violet",
 };
 
 function formatCost(usd: number): string {
