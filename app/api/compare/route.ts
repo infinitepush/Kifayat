@@ -93,9 +93,11 @@ export async function POST(req: NextRequest) {
     const costSavingsPct = Math.max(0, rawCostSavingsPct);
     const isDegraded = optimizedResult.degraded || isNaiveFailed;
 
-    // Persist run to database
+    // Persist run to database (best-effort)
+    let runId = `run_${Date.now()}`;
+    const createdAt = new Date().toISOString();
     try {
-      await prisma.queryRun.create({
+      const created = await prisma.queryRun.create({
         data: {
           prompt,
           naiveTokensIn: naiveResult.tokensIn,
@@ -119,10 +121,36 @@ export async function POST(req: NextRequest) {
           costSavingsPct,
         },
       });
+      runId = created.id;
     } catch (dbErr) {
       // Database failure should not break the API response
       console.error("[/api/compare] DB write failed:", dbErr);
     }
+
+    const runRecord = {
+      id: runId,
+      createdAt,
+      prompt,
+      naiveTokensIn: naiveResult.tokensIn,
+      naiveTokensOut: naiveResult.tokensOut,
+      naiveCostUsd: naiveResult.costUsd,
+      naiveLatencyMs: naiveResult.latencyMs,
+      naiveAnswer: naiveResult.answer,
+      optimizedTokensIn: optimizedResult.totalTokensIn,
+      optimizedTokensOut: optimizedResult.totalTokensOut,
+      optimizedCostUsd,
+      optimizedLatencyMs: optimizedResult.latencyMs,
+      optimizedAnswer: optimizedResult.answer,
+      tierUsed: optimizedResult.tierUsed,
+      intentCategory: optimizedResult.intentCategory,
+      wasDecomposed: optimizedResult.wasDecomposed,
+      subtaskCount: optimizedResult.subtaskCount,
+      degraded: isDegraded,
+      routingConfidence: optimizedResult.routingConfidence,
+      qualityPreservation,
+      tokenSavingsPct: Math.max(0, tokenSavingsPct),
+      costSavingsPct: Math.max(0, costSavingsPct),
+    };
 
     return NextResponse.json({
       naive: {
@@ -148,6 +176,7 @@ export async function POST(req: NextRequest) {
       costSavingsPct: Math.max(0, costSavingsPct),
       routingConfidenceNote:
         "Internal routing confidence is not exposed here. See /api/optimize for details.",
+      run: runRecord,
     });
   } catch (err) {
     console.error("[/api/compare]", err);

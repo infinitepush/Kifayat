@@ -379,43 +379,66 @@ export default function EnginePage() {
   const [error, setError] = useState<string | null>(null);
 
   const [runs, setRuns] = useState<RunRecord[]>([]);
-  const [aggregates, setAggregates] = useState<AggregateStats | null>(null);
-  const [pagination, setPagination] = useState<PaginationInfo | null>(null);
-  const [categories, setCategories] = useState<string[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [filterCategory, setFilterCategory] = useState<string>("");
-
   const [inspectedRun, setInspectedRun] = useState<RunRecord | null>(null);
 
   const chartRef = useRef<HTMLCanvasElement>(null);
   const chartInstance = useRef<Chart | null>(null);
 
-  const fetchRuns = useCallback(
-    async (page = 1, category = "") => {
-      try {
-        const params = new URLSearchParams({ page: String(page), limit: "20" });
-        if (category) params.set("category", category);
-        const res = await fetch(`/api/runs?${params}`);
-        if (!res.ok) return;
-        const data = await res.json();
-        setRuns(data.runs ?? []);
-        setAggregates(data.aggregates ?? null);
-        setPagination(data.pagination ?? null);
-        setCategories(data.categories ?? []);
-      } catch {
-        // Silent
+  // ── Load private runs from browser localStorage on mount ────────────────
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("kifayat_user_runs");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          setRuns(parsed);
+        }
       }
-    },
-    []
+    } catch {
+      // Ignore JSON error
+    }
+  }, []);
+
+  // Compute derived state
+  const categories = Array.from(
+    new Set(runs.map((r) => r.intentCategory).filter(Boolean))
   );
 
-  useEffect(() => {
-    fetchRuns(currentPage, filterCategory);
-  }, [fetchRuns, currentPage, filterCategory]);
+  const filteredRuns = filterCategory
+    ? runs.filter((r) => r.intentCategory === filterCategory)
+    : runs;
+
+  const pageSize = 20;
+  const totalPages = Math.max(1, Math.ceil(filteredRuns.length / pageSize));
+  const paginatedRuns = filteredRuns.slice(
+    (currentPage - 1) * pageSize,
+    currentPage * pageSize
+  );
+
+  const aggregates: AggregateStats | null =
+    runs.length > 0
+      ? {
+          totalRuns: runs.length,
+          avgTokenSavingsPct:
+            runs.reduce((acc, r) => acc + r.tokenSavingsPct, 0) / runs.length,
+          avgCostSavingsPct:
+            runs.reduce((acc, r) => acc + r.costSavingsPct, 0) / runs.length,
+          avgQualityPreservation:
+            runs.reduce((acc, r) => acc + r.qualityPreservation, 0) / runs.length,
+        }
+      : null;
 
   useEffect(() => {
     if (!chartRef.current) return;
-    if (runs.length === 0) return;
+    if (runs.length === 0) {
+      if (chartInstance.current) {
+        chartInstance.current.destroy();
+        chartInstance.current = null;
+      }
+      return;
+    }
 
     const chartRuns = runs.slice(0, 15).reverse();
     const labels = chartRuns.map((_, i) => `Run ${i + 1}`);
@@ -493,7 +516,9 @@ export default function EnginePage() {
       },
     });
 
-    return () => { chartInstance.current?.destroy(); };
+    return () => {
+      chartInstance.current?.destroy();
+    };
   }, [runs]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -516,12 +541,51 @@ export default function EnginePage() {
       });
 
       const data = await res.json();
-      if (!res.ok) { setError(data.error ?? "Request failed"); return; }
+      if (!res.ok) {
+        setError(data.error ?? "Request failed");
+        return;
+      }
 
       setResult(data as CompareResult);
+
+      // Create new private run record
+      const newRun: RunRecord = data.run ?? {
+        id: `run_${Date.now()}`,
+        createdAt: new Date().toISOString(),
+        prompt,
+        naiveTokensIn: data.naive.tokensIn,
+        naiveTokensOut: data.naive.tokensOut,
+        naiveCostUsd: data.naive.costUsd,
+        naiveLatencyMs: data.naive.latencyMs,
+        naiveAnswer: data.naive.answer,
+        optimizedTokensIn: data.optimized.tokensIn,
+        optimizedTokensOut: data.optimized.tokensOut,
+        optimizedCostUsd: data.optimized.costUsd,
+        optimizedLatencyMs: data.optimized.latencyMs,
+        optimizedAnswer: data.optimized.answer,
+        tierUsed: data.optimized.tierUsed,
+        intentCategory: data.optimized.intentCategory,
+        wasDecomposed: data.optimized.wasDecomposed,
+        subtaskCount: 1,
+        degraded: data.optimized.degraded,
+        routingConfidence: 0.9,
+        qualityPreservation: data.qualityPreservation,
+        tokenSavingsPct: data.tokenSavingsPct,
+        costSavingsPct: data.costSavingsPct,
+      };
+
+      setRuns((prev) => {
+        const next = [newRun, ...prev];
+        try {
+          localStorage.setItem("kifayat_user_runs", JSON.stringify(next.slice(0, 200)));
+        } catch {
+          // Ignore
+        }
+        return next;
+      });
+
       setCurrentPage(1);
       setFilterCategory("");
-      fetchRuns(1, "");
     } catch {
       setError("Network error — check your connection and try again.");
     } finally {
@@ -529,10 +593,68 @@ export default function EnginePage() {
     }
   };
 
+  const handleClearHistory = () => {
+    if (typeof window !== "undefined" && window.confirm("Clear your private run history from this browser?")) {
+      try {
+        localStorage.removeItem("kifayat_user_runs");
+      } catch {}
+      setRuns([]);
+      setCurrentPage(1);
+      setFilterCategory("");
+    }
+  };
+
   const handleExport = (format: "json" | "csv") => {
-    const params = new URLSearchParams({ format });
-    if (filterCategory) params.set("category", filterCategory);
-    window.open(`/api/runs/export?${params}`, "_blank");
+    const dataToExport = filterCategory
+      ? runs.filter((r) => r.intentCategory === filterCategory)
+      : runs;
+
+    if (dataToExport.length === 0) return;
+
+    if (format === "json") {
+      const blob = new Blob([JSON.stringify(dataToExport, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `kifayat-history-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } else {
+      const headers = [
+        "ID",
+        "Date",
+        "Prompt",
+        "Intent",
+        "Tier",
+        "NaiveTokens",
+        "OptimizedTokens",
+        "TokenSavingsPct",
+        "CostSavingsPct",
+        "QualityPreservation",
+      ];
+      const rows = dataToExport.map((r) => [
+        r.id,
+        new Date(r.createdAt).toISOString(),
+        `"${r.prompt.replace(/"/g, '""')}"`,
+        r.intentCategory,
+        r.tierUsed,
+        r.naiveTokensIn + r.naiveTokensOut,
+        r.optimizedTokensIn + r.optimizedTokensOut,
+        r.tokenSavingsPct.toFixed(1),
+        r.costSavingsPct.toFixed(1),
+        (r.qualityPreservation * 100).toFixed(1),
+      ]);
+      const csvContent = [headers.join(","), ...rows.map((row) => row.join(","))].join("\n");
+      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `kifayat-history-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
   };
 
   return (
@@ -800,7 +922,12 @@ export default function EnginePage() {
         {/* ── Run History ── */}
         <div className="card">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1rem", flexWrap: "wrap", gap: "0.75rem" }}>
-            <h3 style={{ margin: 0 }}>Run History</h3>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+              <h3 style={{ margin: 0 }}>Run History</h3>
+              <span className="badge badge--slate text-xs" style={{ fontWeight: 500 }}>
+                🔒 Private to your browser
+              </span>
+            </div>
             <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
               {categories.length > 0 && (
                 <select
@@ -815,14 +942,26 @@ export default function EnginePage() {
                   ))}
                 </select>
               )}
-              <button className="btn btn--ghost text-sm" onClick={() => handleExport("json")}>Export JSON</button>
-              <button className="btn btn--ghost text-sm" onClick={() => handleExport("csv")}>Export CSV</button>
+              {runs.length > 0 && (
+                <>
+                  <button className="btn btn--ghost text-sm" onClick={() => handleExport("json")}>Export JSON</button>
+                  <button className="btn btn--ghost text-sm" onClick={() => handleExport("csv")}>Export CSV</button>
+                  <button
+                    className="btn btn--ghost text-sm"
+                    style={{ color: "var(--accent-danger)" }}
+                    onClick={handleClearHistory}
+                    title="Clear history from this browser"
+                  >
+                    Clear History
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
           {runs.length === 0 ? (
             <p className="text-muted text-sm" style={{ textAlign: "center", padding: "2rem 0" }}>
-              No runs yet. Submit a prompt above to get started.
+              No runs in this browser yet. Submit a prompt above to see your private history.
             </p>
           ) : (
             <>
@@ -841,7 +980,7 @@ export default function EnginePage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {runs.map((run) => (
+                    {paginatedRuns.map((run) => (
                       <tr key={run.id} className={run.degraded ? "run-row--degraded" : ""}>
                         <td className="run-prompt-cell">{truncate(run.prompt, 60)}</td>
                         <td><span className="badge badge--slate">{run.intentCategory}</span></td>
@@ -867,15 +1006,15 @@ export default function EnginePage() {
                 </table>
               </div>
 
-              {pagination && pagination.pages > 1 && (
+              {totalPages > 1 && (
                 <div className="pagination">
                   <button className="btn btn--ghost text-sm" disabled={currentPage <= 1} onClick={() => setCurrentPage((p) => p - 1)}>
                     ← Prev
                   </button>
                   <span className="text-muted text-sm">
-                    Page {pagination.page} of {pagination.pages} · {pagination.total} runs
+                    Page {currentPage} of {totalPages} · {filteredRuns.length} runs
                   </span>
-                  <button className="btn btn--ghost text-sm" disabled={currentPage >= pagination.pages} onClick={() => setCurrentPage((p) => p + 1)}>
+                  <button className="btn btn--ghost text-sm" disabled={currentPage >= totalPages} onClick={() => setCurrentPage((p) => p + 1)}>
                     Next →
                   </button>
                 </div>
