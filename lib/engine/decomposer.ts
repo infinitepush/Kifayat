@@ -22,7 +22,7 @@ import type { DecomposedQuery } from "./types";
 // Numbered list detection
 // ---------------------------------------------------------------------------
 
-const NUMBERED_ITEM_RE = /(?:^|\n)\s*(?:\d+[.):])\s+(.+?)(?=\n\s*\d+[.):]|\n*$)/gs;
+const NUMBERED_ITEM_RE = /(?:^|\n)\s*(?:\d+[.):])\s+([\s\S]+?)(?=\n\s*\d+[.):]|\n*$)/g;
 
 function splitByNumberedList(prompt: string): string[] | null {
   const matches = [...prompt.matchAll(NUMBERED_ITEM_RE)];

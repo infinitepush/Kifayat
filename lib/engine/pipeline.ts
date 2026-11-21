@@ -208,11 +208,31 @@ export async function runNaivePipeline(
     );
 
     const rawAnswer = response.choices[0]?.message?.content ?? "";
+    const finishReason = response.choices[0]?.finish_reason ?? "unknown";
     const answer = postProcessAnswer(rawAnswer, "general");
     const tokensIn = response.usage?.prompt_tokens ?? estimateTokens(prompt);
-    const reasoningTokens = (response.usage as any)?.completion_tokens_details?.reasoning_tokens ?? 0;
     const rawTokensOut = response.usage?.completion_tokens ?? estimateTokens(answer);
+    const reasoningTokens = Math.min(
+      (response.usage as any)?.completion_tokens_details?.reasoning_tokens ?? 0,
+      Math.max(0, rawTokensOut - 1)
+    );
     const tokensOut = Math.max(estimateTokens(answer), rawTokensOut - reasoningTokens);
+
+    // Empty-answer guard: if the model returned nothing useful, treat as failure
+    if (!answer.trim()) {
+      console.error(
+        `[pipeline] Naive model returned empty answer.`,
+        `model=${model}, raw length=${rawAnswer.length},`,
+        `finish_reason=${finishReason}, completion_tokens=${rawTokensOut}`
+      );
+      return {
+        answer: "Failed to get naive baseline response.",
+        tokensIn,
+        tokensOut: 0,
+        costUsd: 0,
+        latencyMs: Date.now() - start,
+      };
+    }
 
     return {
       answer,

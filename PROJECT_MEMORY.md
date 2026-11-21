@@ -172,3 +172,147 @@ npx prisma studio  # Browse database
 npm run eval       # Run benchmark eval script (scripts/eval.ts)
 npx tsx scripts/test_validation.ts # Run validation unit tests
 ```
+
+---
+
+## Discovery: Week 2 Closure — Build Errors & Fixes
+
+Date: 2026-09-28
+Status: Active
+
+Bugs found during `npm run build` and fixed:
+
+1. **TS18047: `ctx.parsed.y` possibly null** (`app/page.tsx`)
+   Chart.js tooltip callback's `ctx.parsed.y` type allows `null`.
+   Fix: added `?? 0` fallback: `(ctx.parsed.y ?? 0).toFixed(1)`.
+
+2. **TS1501: regex `s` flag requires ES2018+ target** (`decomposer.ts:25`)
+   The NUMBERED_ITEM_RE used `/gs` flags. The `s` (dotAll) flag requires
+   ES2018+ but tsconfig target was ES2017.
+   Fix: replaced `/gs` with `/g` and `.+?` with `[\s\S]+?`.
+
+3. **TS1501: regex `s`/`m` flags require ES2018+ target** (`confidence.ts:74`)
+   The extraction case used `/\[.*\]|\{.*\}|^[-•*]\s/ms`.
+   Fix: split into two tests: `/\[.*\]|\{[\s\S]*?\}/` and `/^[-•*]\s/m.test(answer.split('\n')[0])`.
+
+Note: `tsconfig.json` target was changed to ES2018 as well, but Next.js TypeScript
+checking overrides the target internally. The actual fix was in the regex patterns.
+
+---
+
+## Decision: Inspector Tier Path Accuracy for Hard Intents
+
+Date: 2026-09-28
+Status: Active
+
+Decision:
+The Run Inspector tier path is reconstructed from `tierUsed` + `intentCategory`,
+not stored directly in the database.
+
+For hard intents (`code`, `reasoning`), the cascade explicitly skips Tier 1
+(cascade.ts:277: `if (!isHardIntent)`).
+So `tierUsed=2` for a code prompt means: `Tier 0 → Tier 2` (not `Tier 0 → Tier 1 → Tier 2`).
+
+Fix applied: RunInspector component checks `run.intentCategory` to determine
+if Tier 1 was skipped when computing the displayed tier path.
+
+Technical debt: This could be made exact by storing the actual tier path
+array in the database, but this adds schema complexity for a cosmetic display.
+Deferred to future enhancement.
+
+---
+
+## Decision: Aggregate Stats Are Global, Not Category-Filtered
+
+Date: 2026-09-28
+Status: Active
+
+Decision:
+The dashboard aggregate stats (avg token savings, avg cost savings, avg quality)
+are computed over ALL non-degraded runs — they do NOT filter by the current
+category filter dropdown selection.
+
+Reason:
+These are headline KPIs for the demo, not analytics for a specific subset.
+Filtering them by category would confuse visitors who see different headline
+numbers depending on what filter is selected.
+
+Impact:
+If you filter the run history to only see "math" runs, the aggregate stats bar
+still shows global averages. This is intentional.
+
+---
+
+## Discovery: Compound Bug — Empty Answer + Token Accounting (CRITICAL)
+
+Date: 2026-09-28
+Status: Active (Fixed in checkpoint-006)
+
+### The Pattern
+
+Two related bugs appeared together and must be understood as a unit:
+
+**Bug A**: Empty post-processed answer marked as successful (degraded=false)
+
+In `callModel()` (cascade.ts), `degraded` was only set in the exception catch block.
+A model that responded HTTP 200 but returned only a preamble string (e.g. "Here is the code:")
+would be stripped by `postProcessAnswer()` to `""`. The code then returned `degraded: false`
+with an empty answer. This created: 0% quality, fake token savings, wrong dashboard metrics.
+
+**Bug B**: Empty-answer guard leaking raw completion_tokens as tokensOut
+
+When Bug A was fixed by adding an empty-answer guard, the guard was written as:
+```ts
+return { answer: "", tokensOut: response.usage?.completion_tokens ?? 0, degraded: true };
+```
+This is WRONG. When the model hit max_tokens (e.g. 1024) generating content that all got
+stripped, `completion_tokens = 1024` was stored as `tokensOut`. This created the "1024
+optimized output tokens" anomaly — the user received 0 useful tokens but the DB recorded 1024.
+
+**Correct fix for the guard**:
+```ts
+return { answer: "", tokensOut: 0, degraded: true };
+```
+The user received ZERO useful output tokens. Always return 0, never the raw API value.
+
+### Rule for Future Agents
+
+1. Any `callModel()` result with empty post-processed answer MUST return `degraded: true`.
+2. An empty-answer result MUST return `tokensOut: 0`, NOT `response.usage?.completion_tokens`.
+3. The naive pipeline also needs the empty-answer guard — it falls through to `isNaiveFailed`
+   detection in the compare route, but logging the failure is important.
+4. The `isNaiveFailed` detection relies on `naiveResult.answer` being either empty or
+   containing "Failed to get naive baseline". Never change this sentinel string.
+5. Do NOT solve empty-answer issues by increasing max_tokens — find why the content is
+   being stripped and fix postProcessAnswer or the model behavior.
+
+### Where to Look If This Recurs
+
+- `lib/engine/cascade.ts` → `callModel()` → empty-answer guard (lines ~217-238)
+- `lib/engine/pipeline.ts` → `runNaivePipeline()` → empty-answer guard
+- `lib/engine/optimizer.ts` → `PREAMBLE_PATTERNS` → check for over-aggressive stripping
+- Server console logs: `[cascade] Tier N post-processed answer is empty.` lines
+- DB: runs with `optimizedAnswer = ''` AND `degraded = false` are historical corruption
+
+---
+
+## Decision: Naive Pipeline Uses "general" Category for postProcessAnswer
+
+Date: 2026-09-28
+Status: Active
+
+Decision:
+`runNaivePipeline()` calls `postProcessAnswer(rawAnswer, "general")` regardless of the
+actual intent category of the prompt.
+
+Reason:
+The naive pipeline is an unoptimized baseline — it has no system prompt and no intent-specific
+instructions. Using the "general" category in postProcessAnswer is consistent with the plain
+user → model call that the naive pipeline represents. Using the actual category (e.g. "code")
+would be incorrect because the naive model wasn't told to return code-fence format.
+
+Impact:
+The "general" PREAMBLE_PATTERNS still strip common filler. If the naive model returns
+only a preamble (without the actual answer), the naive pipeline's empty-answer guard fires
+and returns the "Failed to get naive baseline response." sentinel string.
+

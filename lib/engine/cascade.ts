@@ -211,11 +211,54 @@ async function callModel(
     );
 
     const rawAnswer = response.choices[0]?.message?.content ?? "";
+    const finishReason = response.choices[0]?.finish_reason ?? "unknown";
     const answer = postProcessAnswer(rawAnswer, category);
+
+    // ── Empty-answer guard ───────────────────────────────────────────────────
+    // If post-processing strips the entire response, the run is degraded.
+    // This prevents silent "success" when the model returned only a preamble
+    // (e.g. "Here is the code:\n") that got fully consumed by PREAMBLE_PATTERNS.
+    // Also catches genuine model failures that return whitespace-only content.
+    //
+    // IMPORTANT: tokensOut here is 0, NOT response.usage?.completion_tokens.
+    // The user received zero useful output tokens — reporting the raw API
+    // completion_tokens (which can equal the max_tokens cap, e.g. 1024) would
+    // create a false "1024 optimized output tokens" accounting anomaly.
+    if (!answer.trim()) {
+      console.error(
+        `[cascade] Tier ${tierNum} post-processed answer is empty.`,
+        `raw length=${rawAnswer.length},`,
+        `raw preview=${JSON.stringify(rawAnswer.slice(0, 120))},`,
+        `finish_reason=${finishReason},`,
+        `completion_tokens=${response.usage?.completion_tokens}`
+      );
+      return {
+        answer: "",
+        tokensIn: response.usage?.prompt_tokens ?? 0,
+        tokensOut: 0, // user received 0 useful output tokens
+        latencyMs: Date.now() - start,
+        routingConfidence: 0,
+        tier: tierNum,
+        degraded: true,
+      };
+    }
+
+    // ── Token accounting ─────────────────────────────────────────────────────
+    // reasoning_tokens: present on o-series models; 0 on standard models.
+    // We subtract them because they are internal chain-of-thought tokens, not
+    // output tokens the user receives. Clamped so subtraction never produces
+    // a nonsensical near-zero value for non-reasoning models.
     const tokensIn = response.usage?.prompt_tokens ?? estimateTokens(systemPrompt + userPrompt);
-    const reasoningTokens = (response.usage as any)?.completion_tokens_details?.reasoning_tokens ?? 0;
     const rawTokensOut = response.usage?.completion_tokens ?? estimateTokens(answer);
-    const tokensOut = Math.max(estimateTokens(answer), rawTokensOut - reasoningTokens);
+    const reasoningTokens = Math.min(
+      (response.usage as any)?.completion_tokens_details?.reasoning_tokens ?? 0,
+      Math.max(0, rawTokensOut - 1) // never subtract more than (rawTokensOut - 1)
+    );
+    const effectiveTokensOut = Math.max(
+      estimateTokens(answer),
+      rawTokensOut - reasoningTokens
+    );
+
     const confidence = scoreRoutingConfidence(answer, category);
 
     // Cache successful responses
@@ -226,17 +269,53 @@ async function callModel(
     return {
       answer,
       tokensIn,
-      tokensOut,
+      tokensOut: effectiveTokensOut,
       latencyMs: Date.now() - start,
       routingConfidence: confidence,
       tier: tierNum,
       degraded: false,
     };
-  } catch (err) {
-    console.error(`[cascade] Tier ${tierNum} model call failed:`, err);
+  } catch (err: any) {
+    console.error(`[cascade] Tier ${tierNum} model call failed:`, err?.message || err);
+
+    // ── Groq failed_generation recovery ─────────────────────────────────────
+    // Groq's proxy sometimes returns 400 "Tool choice is none, but model called a tool"
+    // when gpt-oss models output internal JSON formatting (e.g. {"name": "assistant<|channel|>final", "arguments": ...}).
+    // The actual response content is intact inside err.error.failed_generation.
+    const failedGen = err?.error?.failed_generation;
+    if (failedGen && typeof failedGen === "string") {
+      let extracted = "";
+      try {
+        const parsed = JSON.parse(failedGen);
+        extracted = parsed.arguments || parsed.content || "";
+      } catch {
+        const argMatch = failedGen.match(/"arguments"\s*:\s*([\s\S]*)/i);
+        if (argMatch) {
+          extracted = argMatch[1].replace(/\}$/, "").trim();
+        }
+      }
+
+      if (extracted) {
+        const cleanAnswer = postProcessAnswer(extracted, category);
+        if (cleanAnswer.trim()) {
+          console.log(`[cascade] Tier ${tierNum} recovered answer from Groq failed_generation (len=${cleanAnswer.length})`);
+          const confidence = scoreRoutingConfidence(cleanAnswer, category);
+          return {
+            answer: cleanAnswer,
+            tokensIn: responseTokensInFallback(err, systemPrompt, userPrompt),
+            tokensOut: estimateTokens(cleanAnswer),
+            latencyMs: Date.now() - start,
+            routingConfidence: confidence,
+            tier: tierNum,
+            degraded: false,
+          };
+        }
+      }
+    }
+
     // Return degraded result — never crash
     return {
-      answer: "I was unable to process this request. Please try again.",
+      answer: "",
       tokensIn: 0,
       tokensOut: 0,
       latencyMs: Date.now() - start,
@@ -245,6 +324,10 @@ async function callModel(
       degraded: true,
     };
   }
+}
+
+function responseTokensInFallback(err: any, sysPrompt: string, userPrompt: string): number {
+  return err?.error?.usage?.prompt_tokens ?? estimateTokens(sysPrompt + userPrompt);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,15 +410,21 @@ export async function runCascade(input: CascadeInput): Promise<TierResult> {
   // ── Tier 3: Free OSS fallback ─────────────────────────────────────────────
   // Uses the same Groq client but a potentially different model.
   // This is the "always-on" safety net — no key needed beyond GROQ_API_KEY.
+  //
+  // IMPORTANT: Use maxTokens directly (the per-intent budget from INTENT_MAX_TOKENS).
+  // Do NOT apply an artificial cap below maxTokens. The gpt-oss-* models on Groq
+  // return empty content when given insufficient budget for complex prompts (e.g.
+  // code algorithms). The intent budget is the authoritative cap.
   const tier3 = await callModel(
     groqClient,
     TIER3_MODEL,
     systemPrompt,
     userPrompt,
-    Math.min(maxTokens * 2, 1024), // slightly more generous for fallback
+    Math.min(maxTokens, 8192), // honour intent budget; 8192 = Groq model context limit
     category,
     3
   );
 
   return tier3;
 }
+

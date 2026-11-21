@@ -116,15 +116,15 @@ Rules:
 
 const INTENT_MAX_TOKENS: Record<IntentCategory, number> = {
   math: 256,
-  code: 1024,
+  code: 2048,        // raised: gpt-oss models need headroom for complex algorithms
   summarization: 512,
   sentiment: 256,
   factual: 256,
   creative: 512,
-  reasoning: 768,
+  reasoning: 1536,   // raised: step-by-step reasoning needs space
   extraction: 512,
   translation: 768,
-  general: 512,
+  general: 768,      // raised: complex general answers need headroom
 };
 
 // ---------------------------------------------------------------------------

@@ -71,7 +71,7 @@ function checkFormatCompliance(
 
     case "extraction":
       // Should contain structured output
-      if (/\[.*\]|\{.*\}|^[-•*]\s/ms.test(answer)) return 1.0;
+      if (/\[.*\]|\{[\s\S]*?\}/.test(answer) || /^[-•*]\s/m.test(answer.split('\n')[0])) return 1.0;
       return 0.7;
 
     default:

@@ -8,6 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "eval": "tsx scripts/eval.ts",
+    "test:validate": "tsx scripts/test_validation.ts",
+    "test:regression": "tsx scripts/test_code_regression.ts",
     "db:migrate": "prisma migrate dev",
     "db:generate": "prisma generate",
     "db:studio": "prisma studio"
