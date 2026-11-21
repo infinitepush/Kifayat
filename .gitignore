@@ -44,6 +44,7 @@ yarn-error.log*
 
 
 # Checkpoints, benchmark & internal project notes
+*.tsbuildinfo
 CHECKPOINTS/
 CURRENT_STATE.md
 PROJECT_MEMORY.md
