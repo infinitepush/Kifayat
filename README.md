@@ -153,12 +153,5 @@ Results will be output to console and saved to `benchmark-results.json`.
 
 ---
 
-## 📄 Documentation
-
-For deep technical architecture and mathematical proofs, see our standalone PDF guide:
-- `kifayat_architecture_and_cost_optimization.pdf`
-
----
-
 ## 📜 License
 MIT License. Free for open-source and commercial use.
