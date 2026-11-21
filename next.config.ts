@@ -2,15 +2,23 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   async rewrites() {
-    // If BACKEND_URL is set (e.g. on Vercel pointing to Render), proxy /api/* to the backend
-    const backendUrl = process.env.BACKEND_URL;
+    // If BACKEND_URL / NEXT_PUBLIC_BACKEND_URL is set (or running on Vercel), proxy /api/* to Render
+    const backendUrl =
+      process.env.BACKEND_URL ||
+      process.env.NEXT_PUBLIC_BACKEND_URL ||
+      (process.env.VERCEL ? "https://kifayat-d30b.onrender.com" : undefined);
+
     if (!backendUrl) return [];
-    return [
-      {
-        source: "/api/:path*",
-        destination: `${backendUrl}/api/:path*`,
-      },
-    ];
+
+    // Use beforeFiles so the proxy takes priority over local filesystem API routes on Vercel
+    return {
+      beforeFiles: [
+        {
+          source: "/api/:path*",
+          destination: `${backendUrl}/api/:path*`,
+        },
+      ],
+    };
   },
   async headers() {
     // Allow cross-origin API calls (when frontend and backend are hosted on separate domains)
