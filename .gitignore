@@ -41,3 +41,12 @@ yarn-error.log*
 *.pem
 .vscode/
 .idea/
+
+
+# Checkpoints, benchmark & internal project notes
+CHECKPOINTS/
+CURRENT_STATE.md
+PROJECT_MEMORY.md
+benchmark-results.json
+scripts/diagnose_*.ts
+scripts/verify_exact_prompt.ts
