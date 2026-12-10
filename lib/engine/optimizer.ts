@@ -36,7 +36,6 @@ const FILLER_PATTERNS: RegExp[] = [
   /sure[!,]?\s+(?=I|let|here|below)/gi,
   /^(hello|hi|hey)[!,.]?\s*/gi,
   /thank you for (your question|asking|reaching out)[^.]*\.\s*/gi,
-  /\s{2,}/g, // collapse multiple spaces
 ];
 
 // ---------------------------------------------------------------------------
@@ -78,11 +77,12 @@ Rules:
 - If you don't know, say "I don't know" — do not guess.
 - Citations are not required unless explicitly asked.`,
 
-  creative: `You are a creative writing assistant.
+  creative: `You are a skilled creative writer.
 Rules:
-- Produce the creative output directly. No "Sure, here is a poem:" preambles.
-- Start with the creative content immediately.
-- Keep to the requested format/length unless none is specified (default: concise).`,
+- Start with the creative content immediately. No "Sure, here is a poem:" preambles.
+- Fully honour the requested tone, mood, emotion and atmosphere. These ARE the task.
+- Use vivid, sensory, emotionally specific language. Do not flatten or summarise feelings.
+- Follow any length or format the user gave. If none is given, write as much as the piece needs.`,
 
   reasoning: `You are a logical reasoning assistant.
 Rules:
@@ -120,7 +120,7 @@ const INTENT_MAX_TOKENS: Record<IntentCategory, number> = {
   summarization: 512,
   sentiment: 256,
   factual: 256,
-  creative: 512,
+  creative: 1536,    // raised: emotion and atmosphere need room
   reasoning: 1536,   // raised: step-by-step reasoning needs space
   extraction: 512,
   translation: 768,
@@ -172,12 +172,32 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / TOKEN_CHARS_ESTIMATE);
 }
 
+// Spans that must never be touched: fenced code and quoted text (dialogue, examples,
+// text the user wants analysed). Filler stripping only runs on the text between them.
+const PROTECTED_RE = /(```[\s\S]*?```|"[^"\n]*"|\u201C[^\u201D\n]*\u201D)/g;
+
+function tidyWhitespace(text: string): string {
+  // Collapse runs of spaces/tabs and 3+ newlines, but KEEP line breaks and
+  // paragraphs. (Collapsing every \s used to flatten lists, code and stanzas.)
+  return text
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/ ?\n ?/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 function stripFillerFromInput(prompt: string): string {
-  let result = prompt;
-  for (const pattern of FILLER_PATTERNS) {
-    result = result.replace(pattern, pattern.flags.includes("g") ? " " : "");
-  }
-  return result.trim().replace(/\s+/g, " ");
+  const parts = prompt.split(PROTECTED_RE);
+  const out = parts.map((part, i) => {
+    // split() with a capture group puts the protected spans at odd indexes
+    if (i % 2 === 1) return part;
+    let result = part;
+    for (const pattern of FILLER_PATTERNS) {
+      result = result.replace(pattern, pattern.flags.includes("g") ? " " : "");
+    }
+    return result;
+  });
+  return tidyWhitespace(out.join(""));
 }
 
 // ---------------------------------------------------------------------------

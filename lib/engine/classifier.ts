@@ -15,6 +15,7 @@
 
 import OpenAI from "openai";
 import type { ClassificationResult, IntentCategory } from "./types";
+import { getIntentModel } from "./intentmodel";
 
 // ---------------------------------------------------------------------------
 // Regex rules — ordered by specificity (most specific first)
@@ -24,96 +25,118 @@ interface RegexRule {
   pattern: RegExp;
   category: IntentCategory;
   confidence: number;
+  /** Strong rules are precise enough to trust over the embedding model. */
+  strong?: boolean;
 }
 
+// NOTE ON ORDER / TIES: on equal confidence the FIRST matching rule wins, so more
+// specific intents (creative, sentiment) are listed before broad ones (code, factual).
+// The old rules let a bare "write" match code, so "Write a horror story" was routed
+// to the code generator. Creative now comes first and tolerates adjectives
+// ("write a horror story"), and code needs a real code noun.
+const LANGS =
+  "french|spanish|german|hindi|japanese|chinese|arabic|portuguese|italian|russian|korean|urdu";
+
 const REGEX_RULES: RegexRule[] = [
-  // Math — numbers + operators or explicit math keywords
+  // Pure arithmetic: the WHOLE prompt is an expression ("What is 847 * 23 + 1500?").
+  // (The old pattern matched any "3-5" inside a sentence and sent stories to math.)
   {
     pattern:
-      /\b(calculate|compute|solve|evaluate|simplify|derivative|integral|equation|algebra|geometry|probability|statistic|percentage|ratio|factorial|prime|sqrt|square root|modulo|logarithm)\b/i,
+      /^\s*(?:what(?:'s| is)|calculate|compute|evaluate|solve|find)?\s*[:\s]*[\d(][\d\s+\-*/^%().×÷]*[\d)]\s*[=?]?\s*$/i,
     category: "math",
-    confidence: 0.9,
+    confidence: 0.95,
+    strong: true,
   },
+  // Code fences / explicit languages
+  { pattern: /```[\s\S]+```/, category: "code", confidence: 0.95, strong: true },
   {
-    // Pure arithmetic expressions like "what is 42 * 7 + (3^2)"
-    pattern: /\d[\d\s+\-*/^%().]+[\d)]\s*[=?]?/,
-    category: "math",
-    confidence: 0.85,
+    pattern:
+      /\b(python|javascript|typescript|java|c\+\+|rust|golang|sql|bash|react|node\.?js)\b.*\b(function|script|program|code|query|class|component|snippet)\b|\b(function|script|program|code|query|class|component|snippet)\b.*\b(python|javascript|typescript|java|c\+\+|rust|golang|sql|bash|react|node\.?js)\b/i,
+    category: "code",
+    confidence: 0.95,
+    strong: true,
   },
 
-  // Code
+  // Translation
+  {
+    pattern: new RegExp(`\\b(translate|translation)\\b|\\binto (${LANGS})\\b`, "i"),
+    category: "translation",
+    confidence: 0.9,
+    strong: true,
+  },
+
+  // Creative writing — before code, tolerant of adjectives between verb and noun
   {
     pattern:
-      /\b(write|create|implement|generate|code|function|class|algorithm|script|program|debug|fix|refactor|explain this code|what does this code|snippet)\b/i,
-    category: "code",
-    confidence: 0.85,
-  },
-  {
-    // Presence of code-like characters in the prompt body
-    pattern: /```[\s\S]+```|def |function |const |let |var |import |class \w+/,
-    category: "code",
+      /\b(write|compose|draft|craft|tell me)\b[^.?!]{0,50}\b(poem|story|essay|letter|blog|tweet|caption|joke|lyrics|haiku|limerick|speech|screenplay|monologue|scene|narrative|fiction|song)\b|\b(creative writing|fiction|roleplay|pretend|imagine)\b/i,
+    category: "creative",
     confidence: 0.9,
   },
 
-  // Sentiment
+  // Sentiment — needs an explicit sentiment/classification framing
   {
-    pattern:
-      /\b(sentiment|positive|negative|neutral|emotion|feel|opinion|review|tone)\b.*\b(of|in|this|the|about)\b/i,
+    pattern: /\b(sentiment|polarity)\b/i,
     category: "sentiment",
     confidence: 0.9,
   },
   {
-    pattern: /what (is|does).{0,30}(feel|sound|tone|sentiment)/i,
+    pattern:
+      /\b(classify|analy[sz]e|detect|determine|identify)\b[^.?!]{0,30}\b(tone|emotion|feeling|opinion)\b/i,
     category: "sentiment",
     confidence: 0.85,
+  },
+  {
+    pattern: /\bpositive\b.{0,25}\bor\b.{0,25}\b(negative|neutral)\b/i,
+    category: "sentiment",
+    confidence: 0.9,
   },
 
   // Summarization
   {
     pattern:
-      /\b(summarize|summarise|summary|tldr|tl;dr|brief|concise|shorten|condense|key points|main points|overview)\b/i,
+      /\b(summarize|summarise|summary|tldr|tl;dr|shorten|condense|key points|main points|overview)\b/i,
     category: "summarization",
     confidence: 0.9,
   },
 
-  // Translation
+  // Math keywords
   {
     pattern:
-      /\b(translate|translation|in (french|spanish|german|hindi|japanese|chinese|arabic|portuguese|italian|russian|korean|urdu))\b/i,
-    category: "translation",
-    confidence: 0.9,
+      /\b(calculate|compute|solve|simplify|derivative|integral|equation|algebra|geometry|probability|percentage|factorial|sqrt|square root|modulo|logarithm)\b/i,
+    category: "math",
+    confidence: 0.85,
   },
 
-  // Extraction (NER, parsing, extract info)
+  // Code — needs a code noun or an unambiguous coding verb (not a bare "write")
   {
     pattern:
-      /\b(extract|parse|identify|list all|find all|pull out|entities|keywords|names|dates|emails|phone numbers|from the (text|following|above))\b/i,
+      /\b(function|algorithm|script|program|snippet|debug|refactor|implement|regex|stack trace|compile|syntax error)\b|\b(write|create|generate)\b[^.?!]{0,40}\bcode\b|\bexplain (this|the) code\b/i,
+    category: "code",
+    confidence: 0.85,
+  },
+
+  // Extraction
+  {
+    pattern:
+      /\b(extract|parse|pull out|list all|find all|entities|keywords|phone numbers|emails)\b/i,
     category: "extraction",
     confidence: 0.85,
   },
 
-  // Creative writing
+  // Reasoning
   {
     pattern:
-      /\b(write a (poem|story|essay|letter|blog|tweet|caption|joke|lyrics|haiku|limerick|speech|creative)|creative|fiction|imagine|roleplay|pretend)\b/i,
-    category: "creative",
-    confidence: 0.85,
+      /\b(reasoning|logic|logical|compare|contrast|pros and cons|advantages|disadvantages|critique|argument|debate|think through|step by step|trade-?offs?)\b/i,
+    category: "reasoning",
+    confidence: 0.8,
   },
 
   // Factual / Q&A
   {
     pattern:
-      /\b(what is|who is|when was|where is|how does|define|explain|tell me about|what are the|history of|facts about)\b/i,
+      /\b(what is|who is|who invented|when was|where is|how does|define|tell me about|what are the|history of|facts about)\b/i,
     category: "factual",
-    confidence: 0.75, // lower confidence because "what is X" could be many things
-  },
-
-  // Reasoning / logical
-  {
-    pattern:
-      /\b(reason|reasoning|logic|logical|compare|contrast|pros and cons|advantages|disadvantages|evaluate|analyse|analyze|critique|argument|debate|think through|step by step)\b/i,
-    category: "reasoning",
-    confidence: 0.8,
+    confidence: 0.75,
   },
 ];
 
@@ -129,21 +152,24 @@ const CLASSIFIER_MODEL = "openai/gpt-oss-20b";
 function classifyWithRegex(prompt: string): {
   category: IntentCategory;
   confidence: number;
+  strong: boolean;
 } {
   // Trim and normalise whitespace
   const text = prompt.trim().replace(/\s+/g, " ");
 
   let bestCategory: IntentCategory = "general";
   let bestConfidence = 0;
+  let bestStrong = false;
 
   for (const rule of REGEX_RULES) {
     if (rule.pattern.test(text) && rule.confidence > bestConfidence) {
       bestCategory = rule.category;
       bestConfidence = rule.confidence;
+      bestStrong = !!rule.strong;
     }
   }
 
-  return { category: bestCategory, confidence: bestConfidence };
+  return { category: bestCategory, confidence: bestConfidence, strong: bestStrong };
 }
 
 // ---------------------------------------------------------------------------
@@ -205,9 +231,11 @@ Rules:
 /**
  * Classify the intent of a prompt.
  *
- * Process:
- * 1. Try regex rules (free, instant).
- * 2. If confidence < threshold, make ONE cheap model call.
+ * Order of decision:
+ * 1. STRONG regex rules (pure arithmetic, code fences, translate) — precise, free.
+ * 2. Embedding intent model (semantic; also learns online from agreement).
+ * 3. Regular regex rules if confident enough.
+ * 4. ONE cheap-model call as a last resort.
  *
  * @param prompt - The user prompt to classify.
  * @param groqClient - An OpenAI-compatible client pointed at Groq.
@@ -222,19 +250,56 @@ export async function classifyIntent(
 
   const regexResult = classifyWithRegex(prompt);
 
+  // 1. Strong regex wins outright
+  if (regexResult.strong) {
+    return {
+      category: regexResult.category,
+      confidence: regexResult.confidence,
+      usedModelFallback: false,
+      source: "regex",
+    };
+  }
+
+  // 2. Embedding model (null if @xenova/transformers could not load)
+  try {
+    const model = await getIntentModel();
+    if (model) {
+      const pred = await model.classify(prompt);
+      if (model.isConfident(pred)) {
+        // Co-training signal: learn only when regex independently agrees.
+        const agrees =
+          regexResult.confidence >= REGEX_CONFIDENCE_THRESHOLD &&
+          regexResult.category === pred.category;
+        model.learn(pred, agrees);
+        return {
+          category: pred.category,
+          confidence: Math.min(1, pred.similarity),
+          usedModelFallback: false,
+          source: "embedding",
+        };
+      }
+      if (pred) model.learn(pred, false); // low fit -> may seed a discovered cluster
+    }
+  } catch (err) {
+    console.warn("[classifier] embedding model failed, using regex:", err);
+  }
+
+  // 3. Regex if confident
   if (regexResult.confidence >= REGEX_CONFIDENCE_THRESHOLD) {
     return {
       category: regexResult.category,
       confidence: regexResult.confidence,
       usedModelFallback: false,
+      source: "regex",
     };
   }
 
-  // Regex wasn't confident enough — call the cheap model
+  // 4. Cheap-model fallback
   const modelResult = await classifyWithModel(prompt, groqClient);
   return {
     category: modelResult.category,
     confidence: modelResult.confidence,
     usedModelFallback: true,
+    source: "model",
   };
 }
