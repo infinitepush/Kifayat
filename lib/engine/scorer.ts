@@ -28,58 +28,15 @@
  * The API route handles this gracefully.
  */
 
+import { getEmbedder } from "./embedder";
+
 // NOTE ON @xenova/transformers:
 // This package has native build dependencies (sharp/libvips) that can fail on
 // some Windows configurations. If installation fails, we fall back to a simple
 // word-overlap similarity (Jaccard-like). This is less precise but always works.
 // See PROJECT_MEMORY.md for the installation issue notes.
 
-let embeddingPipeline: ((texts: string[]) => Promise<number[][]>) | null = null;
-let pipelineLoadAttempted = false;
-
-/**
- * Lazy-load the embedding pipeline.
- * First call may take a few seconds (model download if not cached).
- * Subsequent calls are instant (model is cached by transformers.js).
- */
-async function getEmbeddingPipeline(): Promise<
-  ((texts: string[]) => Promise<number[][]>) | null
-> {
-  if (pipelineLoadAttempted) return embeddingPipeline;
-  pipelineLoadAttempted = true;
-
-  try {
-    // Dynamic import to avoid top-level ESM issues in Next.js
-    const { pipeline, env } = await import("@xenova/transformers");
-
-    // Cache model in node_modules (not in a temp dir)
-    env.cacheDir = "./models";
-
-    const pipe = await pipeline(
-      "feature-extraction",
-      "Xenova/all-MiniLM-L6-v2"
-    );
-
-    embeddingPipeline = async (texts: string[]) => {
-      const results: number[][] = [];
-      for (const text of texts) {
-        const output = await pipe(text, { pooling: "mean", normalize: true });
-        results.push(Array.from(output.data) as number[]);
-      }
-      return results;
-    };
-
-    console.log("[scorer] Embedding pipeline loaded: all-MiniLM-L6-v2");
-    return embeddingPipeline;
-  } catch (err) {
-    console.warn(
-      "[scorer] @xenova/transformers failed to load, using fallback similarity:",
-      err
-    );
-    embeddingPipeline = null;
-    return null;
-  }
-}
+// The embedding pipeline is shared with the intent model — see embedder.ts.
 
 // ---------------------------------------------------------------------------
 // Fallback: word-overlap similarity (Jaccard-like)
@@ -168,7 +125,7 @@ export async function computeQualityPreservation(
   }
 
   try {
-    const pipe = await getEmbeddingPipeline();
+    const pipe = await getEmbedder();
 
     if (pipe) {
       const [embA, embB] = await pipe([a, b]);

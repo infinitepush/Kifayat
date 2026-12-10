@@ -39,6 +39,8 @@ export interface ClassificationResult {
   confidence: number;
   /** Whether we fell back to a cheap-model call to classify. */
   usedModelFallback: boolean;
+  /** Which stage produced the classification. */
+  source?: "regex" | "embedding" | "model";
 }
 
 // ---------------------------------------------------------------------------
