@@ -31,8 +31,8 @@ flowchart TD
 
     API --> CascadeEngine
     T0 & T1 & T2 & T3 --> Scorer["Local Quality Scorer<br/>all-MiniLM-L6-v2 CPU Embeddings"]
-    Scorer --> LocalDB[("SQLite via Prisma<br/>User · Conversation · Message · QueryRun")]
-    LocalDB --> Workspace
+    Scorer --> ProdDB[("PostgreSQL (Neon) via Prisma<br/>User · Conversation · Message · QueryRun")]
+    ProdDB --> Workspace
 ```
 
 ---
@@ -109,20 +109,36 @@ If prompt cleaning or sanitization strips a response to whitespace, Kifayat dete
 
 ---
 
+## 🗄️ Database Architecture
+
+- **ORM & Schema ([`prisma/schema.prisma`](prisma/schema.prisma))**: Uses Prisma ORM v6 with `provider = "postgresql"`, `url = env("DATABASE_URL")` (pooled runtime connection), and `directUrl = env("DIRECT_URL")` (unpooled direct connection for Prisma migrations).
+- **Models & Ownership**:
+  - `User`: normalized unique `email`, salted `scrypt` `passwordHash`, timestamps.
+  - `Conversation`: belongs to `User` (`onDelete: Cascade`), indexed on `(userId, updatedAt)`.
+  - `Message`: belongs to `Conversation` (`onDelete: Cascade`), optional 1-to-1 link to `QueryRun` (`queryRunId`, `onDelete: SetNull`).
+  - `QueryRun`: stores prompt, naive baseline, optimized output, token/cost/latency metrics, `savingsValid`, `savingsInvalidReason`, `messageId` (`@unique`), and non-secret BYOK execution metadata (`provider`, `effectiveBaseUrl`, `requestedModel`, `confirmedModel`, `byokUsed`, `errorMessage`).
+- **Migrations & Legacy SQLite Tooling**:
+  - Production PostgreSQL migrations live in [`prisma/migrations/`](prisma/migrations/) (`20261211015314_init_postgres`).
+  - Historical SQLite migrations are archived in [`prisma/migrations_sqlite/`](prisma/migrations_sqlite/) for reference.
+  - [`scripts/import_sqlite_snapshot.ts`](scripts/import_sqlite_snapshot.ts) provides an idempotent (`skipDuplicates: true`) importer to migrate existing SQLite records (including legacy unowned `QueryRun` rows with `userId = null`) into PostgreSQL.
+
+---
+
 ## 🛠️ Tech Stack
 
-- **Framework**: Next.js 16.3.6 (App Router, Turbopack), React 19, TypeScript
-- **Database**: SQLite via Prisma (`@prisma/client` / `prisma` v6)
-- **LLM & Math**: `openai` SDK (OpenAI-compatible transport for Groq / OpenAI / OpenRouter / custom), `mathjs`
-- **Local Embeddings**: `@xenova/transformers` (`Xenova/all-MiniLM-L6-v2`, CPU)
+- **Framework**: Next.js 16.3.6 (App Router, Turbopack), React 19, TypeScript 5
+- **Database & ORM**: PostgreSQL (Neon serverless/pooled in production) via Prisma (`@prisma/client` / `prisma` v6)
+- **LLM & Math**: `openai` SDK (OpenAI-compatible transport for Groq / OpenAI / OpenRouter / custom endpoints), `mathjs`
+- **Local Embeddings**: `@xenova/transformers` (`Xenova/all-MiniLM-L6-v2`, CPU; caches to `/tmp/models` on Vercel or `./models` locally)
 - **Visualization**: `chart.js`
 
 ---
 
-## 🚀 Quick Start Guide
+## 🚀 Local Development Setup
 
 ### Prerequisites
 - **Node.js**: v18.0.0 or higher
+- **PostgreSQL database**: A Neon development branch (recommended) or local PostgreSQL instance
 - **Groq API Key**: Free API key from [console.groq.com](https://console.groq.com)
 
 ### 1. Installation
@@ -133,12 +149,17 @@ npm install
 ```
 
 ### 2. Environment Variables
-Copy `.env.local.example` to `.env.local` and configure your values (keep `.env.local` private and never commit it):
-```env
-GROQ_API_KEY=your_groq_api_key_here
-DATABASE_URL="file:./dev.db"
-JWT_SECRET="replace-with-a-32-plus-char-random-secret"
-```
+Copy [`.env.local.example`](.env.local.example) to `.env.local` (never commit `.env` or `.env.local`):
+
+| Variable | Purpose |
+| :--- | :--- |
+| `GROQ_API_KEY` | Default Groq API key for Tier 1, Tier 3 fallback, and Stage 4 classifier fallback |
+| `DATABASE_URL` | PostgreSQL connection string for application runtime (Neon `-pooler` URL recommended) |
+| `DIRECT_URL` | Direct unpooled PostgreSQL connection string used by Prisma CLI migrations |
+| `JWT_SECRET` | Random secret (`>= 16` chars; 32+ bytes recommended) for signing HTTP-only JWT session cookies |
+| `OPENAI_API_KEY` | Optional pooled Tier 2 OpenAI key when BYOK is not supplied |
+| `BACKEND_URL` | Optional; set only when proxying `/api/*` to an external backend service |
+
 Generate a secure `JWT_SECRET` with:
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
@@ -154,19 +175,70 @@ Open [http://localhost:3000](http://localhost:3000) for the homepage, [http://lo
 
 ---
 
-## 🌐 Production Deployment (Vercel + Render Split)
+## 🌐 Production Deployment (Vercel + Neon PostgreSQL)
 
-Kifayat is designed to be deployed cleanly across split infrastructure:
+Kifayat deploys as a full-stack Next.js application on **Vercel** backed by **Neon PostgreSQL**:
 
-1. **Frontend (Vercel)**:
-   - Connect repository to Vercel.
-   - Set Environment Variable: `BACKEND_URL=https://your-backend.onrender.com`.
-   - Vercel automatically proxies `/api/*` calls to Render via `beforeFiles` rewrites.
-2. **Backend (Render)**:
-   - Deploy as a Web Service on Render (Node.js runtime).
-   - Set Build Command: `npm install && npx prisma generate && npm run build`
-   - Set Start Command: `npm run start`
-   - Set Environment Variables: `GROQ_API_KEY=...` and `DATABASE_URL=file:./dev.db`.
+1. **Provision Neon PostgreSQL**:
+   - Create a Neon project with a production branch.
+   - Copy both the **Pooled** (`-pooler`) connection string and the **Direct** (unpooled) connection string.
+2. **Apply Production Migrations**:
+   - Run `npx prisma migrate deploy` with `DATABASE_URL` and `DIRECT_URL` pointing to your Neon production branch.
+3. **Configure Vercel Environment Variables (Production)**:
+   - `DATABASE_URL` — Neon production pooled connection string
+   - `DIRECT_URL` — Neon production direct connection string
+   - `JWT_SECRET` — Cryptographically random secret (`>= 32` chars; required in `NODE_ENV=production`)
+   - `GROQ_API_KEY` — Your Groq API key
+   - Leave `BACKEND_URL` and `NEXT_PUBLIC_BACKEND_URL` unset so Vercel serves its own Next.js `/api/*` routes.
+4. **Build Command**:
+   - `npm run build` executes `prisma generate --schema=prisma/schema.prisma && next build`.
+
+*(Note: `next.config.ts` retains optional `BACKEND_URL` rewrite support if you later choose to extract the backend into a separate service.)*
+
+---
+
+## 🔌 API Overview
+
+| Endpoint | Methods | Auth | Purpose |
+| :--- | :---: | :---: | :--- |
+| `/api/auth/register` | `POST` | Public | Create user account (`scrypt` hash) and set `kifayat_session` cookie |
+| `/api/auth/login` | `POST` | Public | Verify credentials and issue HTTP-only JWT session cookie |
+| `/api/auth/logout` | `POST` | Public | Clear session cookie |
+| `/api/auth/me` | `GET` | Required | Return current authenticated user profile |
+| `/api/conversations` | `GET`, `POST` | Required | List user's conversations or create a new thread |
+| `/api/conversations/[id]` | `GET`, `PATCH`, `DELETE` | Required | Fetch messages + linked `QueryRun`s, rename, or delete a conversation |
+| `/api/conversations/[id]/messages` | `GET`, `POST` | Required | List messages or submit a prompt through Kifayat's pipeline (`compareBaseline`, `forceTier2`, BYOK headers) |
+| `/api/conversations/[id]/analytics` | `GET` | Required | Per-conversation token, savings, quality, tier, model, intent, and complexity analytics |
+| `/api/conversations/from-demo` | `POST` | Required | Continue a `/engine` comparison in a `/workspace` thread without duplicating `QueryRun`s |
+| `/api/runs` | `GET` | Required | Paginated, searchable, filterable, sortable user-scoped `QueryRun` history |
+| `/api/runs/export` | `GET` | Required | User-scoped JSON or CSV export of `QueryRun` history |
+| `/api/runs/import` | `POST` | Required | Explicit ownership-confirmed import of legacy browser-local runs |
+| `/api/compare` | `POST` | Public (rate-limited) | Side-by-side naive vs. optimized comparison (BYOK/persistence scoped when authenticated) |
+| `/api/optimize` | `POST` | Public (rate-limited) | Direct optimized pipeline execution endpoint |
+
+---
+
+## 📁 Project Structure
+
+```text
+Kifayat/
+├── app/
+│   ├── api/                 # App Router API handlers (auth, conversations, runs, compare, optimize)
+│   ├── engine/              # Public optimization demo page (/engine)
+│   ├── login/               # Sign-in page (/login)
+│   ├── register/            # Registration page (/register)
+│   ├── workspace/           # Authenticated workspace, Run Inspector, Analytics & All Runs (/workspace)
+│   └── page.tsx             # Product homepage (/)
+├── lib/
+│   ├── auth.ts              # scrypt password hashing, HS256 JWT, cookie & CSRF origin helpers
+│   ├── db.ts                # PrismaClient singleton
+│   └── engine/              # Pure TypeScript orchestration (classifier, complexity, optimizer, cascade, BYOK, scorer)
+├── prisma/
+│   ├── schema.prisma        # PostgreSQL data model (User, Conversation, Message, QueryRun)
+│   ├── migrations/          # PostgreSQL migrations
+│   └── migrations_sqlite/   # Archived SQLite migration history
+└── scripts/                 # Deterministic test suites, complexity eval, and SQLite→Postgres import script
+```
 
 ---
 
@@ -192,11 +264,19 @@ npm run eval
 Results will be output to console and saved to `benchmark-results.json`.
 
 **Current Limitations:**
-- Live Groq/OpenAI provider tests require user-supplied API keys; deterministic test suites use local HTTP/client mocks.
-- Rate limiting on auth and public demo routes uses an in-memory per-process store (suited to single-instance deployments).
-- Displayed cost savings are estimates based on static per-model token pricing tables.
+- Live Groq/OpenAI/OpenRouter provider calls depend on user-supplied or configured API keys; deterministic test suites use local HTTP/client mocks.
+- Rate limiting on auth and public demo routes uses an in-memory per-process store (per-instance on serverless deployments).
+- `IntentModel` online centroid learning saves to local disk (`data/intent-model.json`), so centroid drift does not persist across stateless serverless invocations on Vercel.
+- Displayed cost savings are estimates based on static per-model token pricing tables and depend on prompt workload.
+
+**Future Roadmap:**
+- Shared rate-limiting store (e.g. Redis) for multi-instance serverless deployments.
+- Persistent database/object-store backing for `IntentModel` centroids across stateless functions.
+- Optional extraction of the orchestration backend to a dedicated service behind `BACKEND_URL`.
 
 ---
 
-## 📜 License
+## 🤝 Contributing & License
+Contributions are welcome via pull requests.
+
 MIT License. Free for open-source and commercial use.
