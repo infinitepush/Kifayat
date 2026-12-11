@@ -41,7 +41,7 @@ export async function GET(req: NextRequest) {
         ? { tierUsed: Number(tierParam) }
         : {}),
       ...(complexity ? { complexityLevel: complexity } : {}),
-      ...(q ? { prompt: { contains: q } } : {}),
+      ...(q ? { prompt: { contains: q, mode: "insensitive" } } : {}),
     };
 
     if (from || to) {

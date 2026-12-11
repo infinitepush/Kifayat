@@ -16,7 +16,7 @@ export async function getEmbedder(): Promise<EmbedFn | null> {
   loadAttempted = true;
   try {
     const { pipeline, env } = await import("@xenova/transformers");
-    env.cacheDir = "./models";
+    env.cacheDir = process.env.VERCEL ? "/tmp/models" : "./models";
     const pipe = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2");
     embedFn = async (texts: string[]) => {
       const out: number[][] = [];
