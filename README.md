@@ -263,11 +263,6 @@ npm run eval
 ```
 Results will be output to console and saved to `benchmark-results.json`.
 
-**Current Limitations:**
-- Live Groq/OpenAI/OpenRouter provider calls depend on user-supplied or configured API keys; deterministic test suites use local HTTP/client mocks.
-- Rate limiting on auth and public demo routes uses an in-memory per-process store (per-instance on serverless deployments).
-- `IntentModel` online centroid learning saves to local disk (`data/intent-model.json`), so centroid drift does not persist across stateless serverless invocations on Vercel.
-- Displayed cost savings are estimates based on static per-model token pricing tables and depend on prompt workload.
 
 **Future Roadmap:**
 - Shared rate-limiting store (e.g. Redis) for multi-instance serverless deployments.
