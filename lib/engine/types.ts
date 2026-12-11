@@ -75,6 +75,16 @@ export interface OptimizedPrompt {
  * Result from running a single tier attempt.
  * The cascade uses this to decide whether to escalate.
  */
+export type Tier0Source = "cache" | "arithmetic";
+
+export type ComplexityLevel = "low" | "medium" | "high";
+
+export interface ComplexityResult {
+  level: ComplexityLevel;
+  score: number;
+  signals: string[];
+}
+
 export interface TierResult {
   answer: string;
   tokensIn: number;
@@ -83,6 +93,24 @@ export interface TierResult {
   /** 0–1 routing confidence heuristic. Used internally — NOT shown as accuracy. */
   routingConfidence: number;
   tier: 0 | 1 | 2 | 3;
+  /** Distinguishes Tier 0 exact-cache hits from local arithmetic evaluation. */
+  tier0Source?: Tier0Source;
+  /** Actual model identifier selected for this execution (confirmed or requested). */
+  selectedModel?: string;
+  /** Exact model ID requested from the provider. */
+  requestedModel?: string;
+  /** Model ID returned by the provider response, when available. */
+  confirmedModel?: string;
+  /** Provider identifier (e.g. "groq", "openai", "openrouter", "custom"). */
+  provider?: string;
+  /** Sanitized provider base URL (never contains credentials). */
+  effectiveBaseUrl?: string;
+  /** Whether a user-supplied BYOK configuration executed this tier. */
+  byokUsed?: boolean;
+  /** Non-sensitive error summary if execution failed. */
+  errorMessage?: string;
+  /** Concise explanation of why the cascade selected this tier. */
+  routingReason?: string;
   /** True if this tier hit an error and produced a degraded/fallback answer. */
   degraded: boolean;
 }
@@ -94,6 +122,7 @@ export interface TierResult {
 export interface SubtaskResult {
   subtask: string;
   classification: ClassificationResult;
+  complexity?: ComplexityResult;
   optimizedPrompt: OptimizedPrompt;
   tierResult: TierResult;
 }
@@ -113,6 +142,26 @@ export interface OptimizedOutput {
 
   /** Highest tier reached across all subtasks. */
   tierUsed: 0 | 1 | 2 | 3;
+  /** Execution source when tierUsed === 0 ("cache" vs "arithmetic"). */
+  tier0Source?: Tier0Source;
+  /** Pre-routing complexity estimate (primary/max across subtasks). */
+  complexity?: ComplexityResult;
+  /** Actual model identifier selected. */
+  selectedModel?: string;
+  /** Exact model ID requested from the provider. */
+  requestedModel?: string;
+  /** Model ID returned by the provider response, when available. */
+  confirmedModel?: string;
+  /** Provider identifier (e.g. "groq", "openai", "openrouter", "custom"). */
+  provider?: string;
+  /** Sanitized provider base URL (never contains credentials). */
+  effectiveBaseUrl?: string;
+  /** Whether a user-supplied BYOK configuration executed this request. */
+  byokUsed?: boolean;
+  /** Non-sensitive error summary if execution failed. */
+  errorMessage?: string;
+  /** Concise routing decision reason. */
+  routingReason?: string;
   /** Primary intent category (from the first or longest subtask). */
   intentCategory: IntentCategory;
   wasDecomposed: boolean;
@@ -137,18 +186,31 @@ export interface NaiveResult {
 
 export interface CompareOutput {
   naive: NaiveResult;
-  optimized: OptimizedOutput & { costUsd: number };
+  optimized: OptimizedOutput & { costUsd: number; cacheHit: boolean };
   qualityPreservation: number; // cosine similarity of embeddings
-  tokenSavingsPct: number;
-  costSavingsPct: number;
+  tokenSavingsPct: number | null;
+  costSavingsPct: number | null;
+  savingsValid: boolean;
+  savingsInvalidReason?: string;
 }
 
 // ---------------------------------------------------------------------------
 // BYOK context (request-scoped, never persisted)
 // ---------------------------------------------------------------------------
 
+export type ByokProvider = "openai" | "groq" | "openrouter" | "custom";
+
 export interface ByokContext {
   apiKey: string;
   /** OpenAI-compatible base URL. Defaults to OpenAI's endpoint if not supplied. */
   baseUrl?: string;
+  /** Explicit model ID selected by the user for Tier 2 BYOK. */
+  model?: string;
+  /** Provider identifier (openai, groq, openrouter, custom). */
+  provider?: ByokProvider;
+}
+
+export interface ConversationContextMessage {
+  role: "user" | "assistant";
+  content: string;
 }

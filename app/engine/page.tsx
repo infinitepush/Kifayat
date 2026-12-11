@@ -1,10 +1,10 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
-import { Chart, registerables } from "chart.js";
+import { useState, useEffect } from "react";
 import Link from "next/link";
-
-Chart.register(...registerables);
+import { useRouter } from "next/navigation";
+import { BYOK_PRESETS } from "@/lib/engine/byok";
+import type { ByokProvider } from "@/lib/engine/types";
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -23,19 +23,27 @@ interface CompareResult {
     costUsd: number;
     latencyMs: number;
     tierUsed: number;
+    tier0Source?: "cache" | "arithmetic";
+    complexity?: { level: "low" | "medium" | "high"; score: number; signals: string[] };
+    selectedModel?: string;
+    routingReason?: string;
+    cacheHit?: boolean;
     intentCategory: string;
     wasDecomposed: boolean;
     degraded: boolean;
   };
   qualityPreservation: number;
-  tokenSavingsPct: number;
-  costSavingsPct: number;
+  tokenSavingsPct: number | null;
+  costSavingsPct: number | null;
+  savingsValid?: boolean;
+  savingsInvalidReason?: string;
 }
 
 interface RunRecord {
   id: string;
   createdAt: string;
   prompt: string;
+  naiveModel?: string | null;
   naiveTokensIn: number;
   naiveTokensOut: number;
   naiveCostUsd: number;
@@ -47,14 +55,19 @@ interface RunRecord {
   optimizedLatencyMs: number;
   optimizedAnswer: string;
   tierUsed: number;
+  tier0Source?: "cache" | "arithmetic";
+  complexity?: { level: "low" | "medium" | "high"; score: number; signals: string[] };
+  selectedModel?: string;
+  routingReason?: string;
   intentCategory: string;
   wasDecomposed: boolean;
   subtaskCount: number;
   degraded: boolean;
   routingConfidence: number;
   qualityPreservation: number;
-  tokenSavingsPct: number;
-  costSavingsPct: number;
+  tokenSavingsPct: number | null;
+  costSavingsPct: number | null;
+  savingsValid?: boolean;
 }
 
 interface AggregateStats {
@@ -101,6 +114,22 @@ const TIER_MODEL_LABELS: Record<number, string> = {
   3: "openai/gpt-oss-20b via Groq (fallback)",
 };
 
+function getTierLabel(tierUsed: number, tier0Source?: "cache" | "arithmetic"): string {
+  if (tierUsed === 0) {
+    return tier0Source === "cache" ? "Tier 0 · Cache Hit" : "Tier 0 · Heuristic";
+  }
+  return TIER_LABELS[tierUsed] ?? `Tier ${tierUsed}`;
+}
+
+function getTierModelLabel(tierUsed: number, tier0Source?: "cache" | "arithmetic"): string {
+  if (tierUsed === 0) {
+    return tier0Source === "cache"
+      ? "Exact-match cache (no API call)"
+      : "Local heuristic (no API call)";
+  }
+  return TIER_MODEL_LABELS[tierUsed] ?? "Unknown";
+}
+
 function formatCost(usd: number): string {
   if (usd === 0) return "$0.000";
   if (usd < 0.001) return `$${(usd * 1000).toFixed(3)}m`;
@@ -115,7 +144,8 @@ function formatMs(ms: number): string {
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
-function formatPct(n: number): string {
+function formatPct(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return "N/A";
   return `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
 }
 
@@ -149,7 +179,9 @@ function RunInspector({
   const HARD_INTENTS = ["code", "reasoning"];
   const isHard = HARD_INTENTS.includes(run.intentCategory);
   const tierPath = (() => {
-    if (run.tierUsed === 0) return ["Tier 0 (Heuristic)"];
+    if (run.tierUsed === 0) {
+      return [run.tier0Source === "cache" ? "Tier 0 (Exact-Match Cache Hit)" : "Tier 0 (Heuristic)"];
+    }
     if (run.tierUsed === 1) {
       if (isHard) return ["Tier 0 →", "Tier 2 (Strong/BYOK) — Hard intent, Tier 1 skipped"];
       return ["Tier 0 →", "Tier 1 (Fast)"];
@@ -209,16 +241,37 @@ function RunInspector({
                 <span className="inspector-kv__key">Tier Used</span>
                 <span className="inspector-kv__val">
                   <span className={TIER_BADGE_CLASS[run.tierUsed] ?? "badge badge--slate"}>
-                    {TIER_LABELS[run.tierUsed]}
+                    {getTierLabel(run.tierUsed, run.tier0Source)}
                   </span>
                 </span>
               </div>
               <div className="inspector-kv">
                 <span className="inspector-kv__key">Model</span>
                 <span className="inspector-kv__val text-muted">
-                  {TIER_MODEL_LABELS[run.tierUsed]}
+                  {run.selectedModel ?? getTierModelLabel(run.tierUsed, run.tier0Source)}
                 </span>
               </div>
+              {run.complexity && (
+                <div className="inspector-kv">
+                  <span className="inspector-kv__key">Complexity</span>
+                  <span className="inspector-kv__val">
+                    <span className="badge badge--slate" style={{ textTransform: "uppercase" }}>
+                      {run.complexity.level} ({run.complexity.score.toFixed(2)})
+                    </span>
+                    {run.complexity.signals.length > 0 && (
+                      <span className="text-xs text-muted" style={{ marginLeft: "0.5rem" }}>
+                        {run.complexity.signals.join(", ")}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              )}
+              {run.routingReason && (
+                <div className="inspector-kv">
+                  <span className="inspector-kv__key">Routing Reason</span>
+                  <span className="inspector-kv__val text-muted">{run.routingReason}</span>
+                </div>
+              )}
               <div className="inspector-kv">
                 <span className="inspector-kv__key">Routing Confidence</span>
                 <span className="inspector-kv__val">
@@ -289,7 +342,7 @@ function RunInspector({
                 <span>{formatTokens(run.optimizedTokensIn + run.optimizedTokensOut)}</span>
                 <span
                   style={{
-                    color: run.tokenSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)",
+                    color: run.tokenSavingsPct === null ? "var(--text-muted)" : run.tokenSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)",
                     fontWeight: 600,
                   }}
                 >
@@ -302,7 +355,7 @@ function RunInspector({
                 <span>{formatCost(run.optimizedCostUsd)}</span>
                 <span
                   style={{
-                    color: run.costSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)",
+                    color: run.costSavingsPct === null ? "var(--text-muted)" : run.costSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)",
                     fontWeight: 600,
                   }}
                 >
@@ -370,156 +423,43 @@ function RunInspector({
 // ─── Engine Page ──────────────────────────────────────────────────────────
 
 export default function EnginePage() {
+  const router = useRouter();
+  const [authUser, setAuthUser] = useState<{ id: string; email: string; name: string | null } | null>(null);
   const [prompt, setPrompt] = useState("");
+  const [byokProvider, setByokProvider] = useState<ByokProvider>("groq");
   const [byokKey, setByokKey] = useState("");
-  const [byokBaseUrl, setByokBaseUrl] = useState("");
+  const [showByokKey, setShowByokKey] = useState(false);
+  const [byokBaseUrl, setByokBaseUrl] = useState(BYOK_PRESETS.groq.baseUrl);
+  const [byokModel, setByokModel] = useState(BYOK_PRESETS.groq.defaultModel);
+  const [forceTier2, setForceTier2] = useState(false);
   const [showByok, setShowByok] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [continuing, setContinuing] = useState(false);
   const [result, setResult] = useState<CompareResult | null>(null);
+  const [lastRun, setLastRun] = useState<RunRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [legacyBrowserCount, setLegacyBrowserCount] = useState(0);
 
-  const [runs, setRuns] = useState<RunRecord[]>([]);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [filterCategory, setFilterCategory] = useState<string>("");
-  const [inspectedRun, setInspectedRun] = useState<RunRecord | null>(null);
-
-  const chartRef = useRef<HTMLCanvasElement>(null);
-  const chartInstance = useRef<Chart | null>(null);
-
-  // ── Load private runs from browser localStorage on mount ────────────────
   useEffect(() => {
+    fetch("/api/auth/me")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.user) setAuthUser(d.user);
+      })
+      .catch(() => {});
+
     try {
       const saved = localStorage.getItem("kifayat_user_runs");
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          setRuns(parsed);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setLegacyBrowserCount(parsed.length);
         }
       }
     } catch {
-      // Ignore JSON error
+      // Ignore malformed JSON
     }
   }, []);
-
-  // Compute derived state
-  const categories = Array.from(
-    new Set(runs.map((r) => r.intentCategory).filter(Boolean))
-  );
-
-  const filteredRuns = filterCategory
-    ? runs.filter((r) => r.intentCategory === filterCategory)
-    : runs;
-
-  const pageSize = 20;
-  const totalPages = Math.max(1, Math.ceil(filteredRuns.length / pageSize));
-  const paginatedRuns = filteredRuns.slice(
-    (currentPage - 1) * pageSize,
-    currentPage * pageSize
-  );
-
-  const aggregates: AggregateStats | null =
-    runs.length > 0
-      ? {
-          totalRuns: runs.length,
-          avgTokenSavingsPct:
-            runs.reduce((acc, r) => acc + r.tokenSavingsPct, 0) / runs.length,
-          avgCostSavingsPct:
-            runs.reduce((acc, r) => acc + r.costSavingsPct, 0) / runs.length,
-          avgQualityPreservation:
-            runs.reduce((acc, r) => acc + r.qualityPreservation, 0) / runs.length,
-        }
-      : null;
-
-  useEffect(() => {
-    if (!chartRef.current) return;
-    if (runs.length === 0) {
-      if (chartInstance.current) {
-        chartInstance.current.destroy();
-        chartInstance.current = null;
-      }
-      return;
-    }
-
-    const chartRuns = runs.slice(0, 15).reverse();
-    const labels = chartRuns.map((_, i) => `Run ${i + 1}`);
-    const tokenData = chartRuns.map((r) => r.tokenSavingsPct);
-    const qualityData = chartRuns.map((r) => r.qualityPreservation * 100);
-
-    if (chartInstance.current) chartInstance.current.destroy();
-
-    chartInstance.current = new Chart(chartRef.current, {
-      type: "bar",
-      data: {
-        labels,
-        datasets: [
-          {
-            label: "Token Savings %",
-            data: tokenData,
-            backgroundColor: "rgba(192, 157, 73, 0.4)",
-            borderColor: "rgba(192, 157, 73, 0.9)",
-            borderWidth: 1,
-            borderRadius: 4,
-            yAxisID: "y",
-          },
-          {
-            label: "Quality Preservation %",
-            data: qualityData,
-            backgroundColor: "rgba(61, 122, 111, 0.15)",
-            borderColor: "rgba(61, 122, 111, 0.85)",
-            borderWidth: 2,
-            type: "line",
-            tension: 0.4,
-            pointRadius: 4,
-            yAxisID: "y",
-          },
-        ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        interaction: { mode: "index", intersect: false },
-        plugins: {
-          legend: {
-            labels: {
-              color: "#9b8f80",
-              font: { family: "Inter", size: 12 },
-              boxWidth: 12,
-            },
-          },
-          tooltip: {
-            backgroundColor: "rgba(14, 12, 10, 0.95)",
-            borderColor: "rgba(192, 157, 73, 0.3)",
-            borderWidth: 1,
-            titleColor: "#f0ece4",
-            bodyColor: "#9b8f80",
-            callbacks: {
-              label: (ctx) => `${ctx.dataset.label}: ${(ctx.parsed.y ?? 0).toFixed(1)}%`,
-            },
-          },
-        },
-        scales: {
-          x: {
-            grid: { color: "rgba(255,255,255,0.03)" },
-            ticks: { color: "#4a4440", font: { size: 11 } },
-          },
-          y: {
-            min: 0,
-            max: 100,
-            grid: { color: "rgba(255,255,255,0.03)" },
-            ticks: {
-              color: "#4a4440",
-              font: { size: 11 },
-              callback: (v) => `${v}%`,
-            },
-          },
-        },
-      },
-    });
-
-    return () => {
-      chartInstance.current?.destroy();
-    };
-  }, [runs]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -528,16 +468,24 @@ export default function EnginePage() {
     setLoading(true);
     setError(null);
     setResult(null);
+    setLastRun(null);
 
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (byokKey.trim()) headers["X-BYOK-Key"] = byokKey.trim();
-      if (byokBaseUrl.trim()) headers["X-BYOK-BaseURL"] = byokBaseUrl.trim();
+      if (authUser && byokKey.trim()) {
+        headers["X-BYOK-Key"] = byokKey.trim();
+        headers["X-BYOK-Provider"] = byokProvider;
+        if (byokBaseUrl.trim()) headers["X-BYOK-BaseURL"] = byokBaseUrl.trim();
+        if (byokModel.trim()) headers["X-BYOK-Model"] = byokModel.trim();
+      }
 
       const res = await fetch("/api/compare", {
         method: "POST",
         headers,
-        body: JSON.stringify({ prompt }),
+        body: JSON.stringify({
+          prompt,
+          forceTier2: Boolean(authUser && byokKey.trim() && forceTier2),
+        }),
       });
 
       const data = await res.json();
@@ -547,45 +495,9 @@ export default function EnginePage() {
       }
 
       setResult(data as CompareResult);
-
-      // Create new private run record
-      const newRun: RunRecord = data.run ?? {
-        id: `run_${Date.now()}`,
-        createdAt: new Date().toISOString(),
-        prompt,
-        naiveTokensIn: data.naive.tokensIn,
-        naiveTokensOut: data.naive.tokensOut,
-        naiveCostUsd: data.naive.costUsd,
-        naiveLatencyMs: data.naive.latencyMs,
-        naiveAnswer: data.naive.answer,
-        optimizedTokensIn: data.optimized.tokensIn,
-        optimizedTokensOut: data.optimized.tokensOut,
-        optimizedCostUsd: data.optimized.costUsd,
-        optimizedLatencyMs: data.optimized.latencyMs,
-        optimizedAnswer: data.optimized.answer,
-        tierUsed: data.optimized.tierUsed,
-        intentCategory: data.optimized.intentCategory,
-        wasDecomposed: data.optimized.wasDecomposed,
-        subtaskCount: 1,
-        degraded: data.optimized.degraded,
-        routingConfidence: 0.9,
-        qualityPreservation: data.qualityPreservation,
-        tokenSavingsPct: data.tokenSavingsPct,
-        costSavingsPct: data.costSavingsPct,
-      };
-
-      setRuns((prev) => {
-        const next = [newRun, ...prev];
-        try {
-          localStorage.setItem("kifayat_user_runs", JSON.stringify(next.slice(0, 200)));
-        } catch {
-          // Ignore
-        }
-        return next;
-      });
-
-      setCurrentPage(1);
-      setFilterCategory("");
+      if (data.run) {
+        setLastRun(data.run as RunRecord);
+      }
     } catch {
       setError("Network error — check your connection and try again.");
     } finally {
@@ -593,68 +505,56 @@ export default function EnginePage() {
     }
   };
 
-  const handleClearHistory = () => {
-    if (typeof window !== "undefined" && window.confirm("Clear your private run history from this browser?")) {
-      try {
-        localStorage.removeItem("kifayat_user_runs");
-      } catch {}
-      setRuns([]);
-      setCurrentPage(1);
-      setFilterCategory("");
+  const handleContinueInWorkspace = async () => {
+    if (!result || continuing) return;
+    setContinuing(true);
+    try {
+      const res = await fetch("/api/conversations/from-demo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          runId: lastRun?.id,
+          prompt: lastRun?.prompt ?? prompt,
+          optimizedAnswer: result.optimized.answer,
+          tierUsed: result.optimized.tierUsed,
+          tier0Source: result.optimized.tier0Source,
+          intentCategory: result.optimized.intentCategory,
+          complexityLevel: result.optimized.complexity?.level,
+          complexityScore: result.optimized.complexity?.score,
+          selectedModel: result.optimized.selectedModel,
+          routingReason: result.optimized.routingReason,
+          degraded: result.optimized.degraded,
+          optimizedTokensIn: result.optimized.tokensIn,
+          optimizedTokensOut: result.optimized.tokensOut,
+          optimizedCostUsd: result.optimized.costUsd,
+          optimizedLatencyMs: result.optimized.latencyMs,
+          naiveModel: lastRun?.naiveModel,
+          naiveTokensIn: result.naive.tokensIn,
+          naiveTokensOut: result.naive.tokensOut,
+          naiveCostUsd: result.naive.costUsd,
+          naiveLatencyMs: result.naive.latencyMs,
+          naiveAnswer: result.naive.answer,
+          qualityPreservation: result.qualityPreservation,
+          tokenSavingsPct: result.tokenSavingsPct,
+          costSavingsPct: result.costSavingsPct,
+          savingsValid: result.savingsValid,
+          savingsInvalidReason: result.savingsInvalidReason,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.conversationId) {
+        router.push(`/workspace?conversationId=${data.conversationId}&messageId=${data.messageId}`);
+      } else {
+        setError(data?.error || "Could not open conversation in workspace.");
+      }
+    } finally {
+      setContinuing(false);
     }
   };
 
-  const handleExport = (format: "json" | "csv") => {
-    const dataToExport = filterCategory
-      ? runs.filter((r) => r.intentCategory === filterCategory)
-      : runs;
-
-    if (dataToExport.length === 0) return;
-
-    if (format === "json") {
-      const blob = new Blob([JSON.stringify(dataToExport, null, 2)], {
-        type: "application/json",
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `kifayat-history-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } else {
-      const headers = [
-        "ID",
-        "Date",
-        "Prompt",
-        "Intent",
-        "Tier",
-        "NaiveTokens",
-        "OptimizedTokens",
-        "TokenSavingsPct",
-        "CostSavingsPct",
-        "QualityPreservation",
-      ];
-      const rows = dataToExport.map((r) => [
-        r.id,
-        new Date(r.createdAt).toISOString(),
-        `"${r.prompt.replace(/"/g, '""')}"`,
-        r.intentCategory,
-        r.tierUsed,
-        r.naiveTokensIn + r.naiveTokensOut,
-        r.optimizedTokensIn + r.optimizedTokensOut,
-        r.tokenSavingsPct.toFixed(1),
-        r.costSavingsPct.toFixed(1),
-        (r.qualityPreservation * 100).toFixed(1),
-      ]);
-      const csvContent = [headers.join(","), ...rows.map((row) => row.join(","))].join("\n");
-      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `kifayat-history-${new Date().toISOString().slice(0, 10)}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
-    }
+  const handleLogout = async () => {
+    await fetch("/api/auth/logout", { method: "POST" });
+    setAuthUser(null);
   };
 
   return (
@@ -669,15 +569,34 @@ export default function EnginePage() {
           </Link>
 
           <nav className="eng-nav__links">
-            <a
-              href="https://github.com/infinitepush/Kifayat"
-              className="lp-nav__link"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              GitHub
-            </a>
-            <Link href="/" className="lp-nav__link">← Back to Home</Link>
+            <Link href="/" className="lp-nav__link">Home</Link>
+            {authUser ? (
+              <>
+                <Link href="/workspace" className="lp-nav__link">Workspace</Link>
+                <Link href="/workspace?view=runs" className="lp-nav__link">All Runs</Link>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="lp-nav__link"
+                  style={{ background: "transparent", border: "none", cursor: "pointer" }}
+                >
+                  Sign Out
+                </button>
+              </>
+            ) : (
+              <>
+                <Link href="/login" className="lp-nav__link">Sign In</Link>
+                <Link href="/register" className="lp-nav__link">Create Account</Link>
+                <a
+                  href="https://github.com/infinitepush/Kifayat"
+                  className="lp-nav__link"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  GitHub
+                </a>
+              </>
+            )}
           </nav>
         </div>
       </header>
@@ -686,31 +605,24 @@ export default function EnginePage() {
         {/* ── Page Title ── */}
         <div className="eng-title-row">
           <div>
-            <h1 className="eng-title">Live Optimization Engine</h1>
+            <h1 className="eng-title">Public Optimization Demo</h1>
             <p className="eng-subtitle">
-              Run any prompt through Kifayat&apos;s 4-tier cascade and compare it against a naive frontier baseline.
+              Test Kifayat&apos;s 4-tier adaptive cascade side-by-side against a naive frontier baseline.
+              {authUser
+                ? " Save or continue any comparison directly in your private Workspace."
+                : " Anonymous demo requests are rate-limited; sign in to save persistent conversations and run history."}
             </p>
           </div>
         </div>
 
-        {/* ── Aggregate Stats ── */}
-        {aggregates && aggregates.totalRuns > 0 && (
-          <div className="stats-grid">
-            <div className="stat-card">
-              <div className="stat-card__value">{aggregates.totalRuns}</div>
-              <div className="stat-card__label">Validated Runs</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-card__value">{aggregates.avgTokenSavingsPct.toFixed(1)}%</div>
-              <div className="stat-card__label">Avg Token Savings</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-card__value">{aggregates.avgCostSavingsPct.toFixed(1)}%</div>
-              <div className="stat-card__label">Avg Cost Savings</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-card__value">{(aggregates.avgQualityPreservation * 100).toFixed(1)}%</div>
-              <div className="stat-card__label">Avg Quality Score</div>
+        {legacyBrowserCount > 0 && (
+          <div className="card" style={{ marginBottom: "1.25rem", borderColor: "rgba(192, 157, 73, 0.35)" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
+              <span className="text-sm">
+                You have <strong>{legacyBrowserCount}</strong> legacy browser-local run(s). Sign in and visit{" "}
+                <Link href="/workspace?view=runs" style={{ color: "var(--accent-glow)" }}>Workspace → All Runs</Link>{" "}
+                to import, export, or clear them safely.
+              </span>
             </div>
           </div>
         )}
@@ -749,60 +661,139 @@ export default function EnginePage() {
               />
             </div>
 
-            <div style={{ marginTop: "0.75rem" }}>
-              <button
-                type="button"
-                id="byok-toggle"
-                className="btn btn--ghost text-sm"
-                onClick={() => setShowByok((v) => !v)}
-              >
-                {showByok ? "▾" : "▸"} BYOK API Key{" "}
-                <span className="text-muted">(optional — enables Tier 2 strong model)</span>
-                {byokKey.trim() && !showByok && (
-                  <span className="badge badge--gold" style={{ marginLeft: "0.5rem" }}>Tier 2 BYOK Active</span>
-                )}
-              </button>
-
-              {showByok && (
-                <div className="byok-panel" style={{ marginTop: "0.75rem" }}>
-                  <div className="form-group">
-                    <label className="form-label" htmlFor="byok-key-input">API Key</label>
-                    <input
-                      id="byok-key-input"
-                      type="password"
-                      className="form-input"
-                      placeholder="sk-… (never stored server-side)"
-                      value={byokKey}
-                      onChange={(e) => setByokKey(e.target.value)}
-                      autoComplete="off"
-                    />
-                  </div>
-                  <div className="form-group" style={{ marginTop: "0.5rem" }}>
-                    <label className="form-label" htmlFor="byok-baseurl-input">
-                      Custom Base URL{" "}
-                      <span className="text-muted text-xs">(optional — defaults to OpenAI)</span>
-                    </label>
-                    <input
-                      id="byok-baseurl-input"
-                      type="text"
-                      className="form-input"
-                      placeholder="https://api.openai.com/v1"
-                      value={byokBaseUrl}
-                      onChange={(e) => setByokBaseUrl(e.target.value)}
-                      autoComplete="off"
-                    />
-                  </div>
-                  {byokKey.trim() && (
-                    <div className="byok-active-banner">
-                      <span className="badge badge--gold">Tier 2 BYOK Active</span>
-                      <span className="text-xs text-muted" style={{ marginLeft: "0.5rem" }}>
-                        Your key is sent in a request header only. It is never logged, stored, or persisted.
-                      </span>
-                    </div>
+            {authUser ? (
+              <div style={{ marginTop: "0.75rem" }}>
+                <button
+                  type="button"
+                  id="byok-toggle"
+                  className="btn btn--ghost text-sm"
+                  onClick={() => setShowByok((v) => !v)}
+                >
+                  {showByok ? "▾" : "▸"} BYOK API Key{" "}
+                  <span className="text-muted">(optional — enables Tier 2 strong model)</span>
+                  {byokKey.trim() && !showByok && (
+                    <span className="badge badge--gold" style={{ marginLeft: "0.5rem" }}>
+                      Tier 2 BYOK Active · {BYOK_PRESETS[byokProvider].label} · {byokModel || "No model"}
+                    </span>
                   )}
-                </div>
-              )}
-            </div>
+                </button>
+
+                {showByok && (
+                  <div className="byok-panel" style={{ marginTop: "0.75rem" }}>
+                    <div className="form-group">
+                      <label className="form-label" htmlFor="byok-provider-select">Provider</label>
+                      <select
+                        id="byok-provider-select"
+                        className="form-input"
+                        value={byokProvider}
+                        onChange={(e) => {
+                          const nextProv = e.target.value as ByokProvider;
+                          const prevDefault = BYOK_PRESETS[byokProvider].defaultModel;
+                          const nextPreset = BYOK_PRESETS[nextProv];
+                          setByokProvider(nextProv);
+                          setByokBaseUrl(nextPreset.baseUrl);
+                          if (!byokModel.trim() || byokModel === prevDefault) {
+                            setByokModel(nextPreset.defaultModel);
+                          }
+                        }}
+                      >
+                        <option value="groq">Groq</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="openrouter">OpenRouter</option>
+                        <option value="custom">Custom OpenAI-Compatible</option>
+                      </select>
+                    </div>
+                    <div className="form-group" style={{ marginTop: "0.5rem" }}>
+                      <label className="form-label" htmlFor="byok-key-input">API Key</label>
+                      <div style={{ display: "flex", gap: "0.5rem" }}>
+                        <input
+                          id="byok-key-input"
+                          type={showByokKey ? "text" : "password"}
+                          className="form-input"
+                          placeholder="sk-… / gsk_… (never stored server-side)"
+                          value={byokKey}
+                          onChange={(e) => setByokKey(e.target.value)}
+                          autoComplete="off"
+                        />
+                        <button
+                          type="button"
+                          className="btn btn--ghost text-xs"
+                          onClick={() => setShowByokKey((v) => !v)}
+                        >
+                          {showByokKey ? "Hide" : "Show"}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="form-group" style={{ marginTop: "0.5rem" }}>
+                      <label className="form-label" htmlFor="byok-baseurl-input">
+                        Base URL
+                      </label>
+                      <input
+                        id="byok-baseurl-input"
+                        type="text"
+                        className="form-input"
+                        placeholder="https://api.groq.com/openai/v1"
+                        value={byokBaseUrl}
+                        onChange={(e) => setByokBaseUrl(e.target.value)}
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div className="form-group" style={{ marginTop: "0.5rem" }}>
+                      <label className="form-label" htmlFor="byok-model-input">
+                        Model ID
+                      </label>
+                      <input
+                        id="byok-model-input"
+                        type="text"
+                        className="form-input"
+                        placeholder={BYOK_PRESETS[byokProvider].modelPlaceholder}
+                        value={byokModel}
+                        onChange={(e) => setByokModel(e.target.value)}
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "0.65rem", flexWrap: "wrap", gap: "0.5rem" }}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontSize: "0.8rem", cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={forceTier2}
+                          onChange={(e) => setForceTier2(e.target.checked)}
+                        />
+                        Force Tier 2 (direct BYOK test)
+                      </label>
+                      <button
+                        type="button"
+                        className="btn btn--ghost text-xs"
+                        onClick={() => {
+                          setByokKey("");
+                          setShowByokKey(false);
+                          setByokProvider("groq");
+                          setByokBaseUrl(BYOK_PRESETS.groq.baseUrl);
+                          setByokModel(BYOK_PRESETS.groq.defaultModel);
+                          setForceTier2(false);
+                        }}
+                      >
+                        Reset BYOK
+                      </button>
+                    </div>
+                    {byokKey.trim() && (
+                      <div className="byok-active-banner" style={{ marginTop: "0.6rem" }}>
+                        <span className="badge badge--gold">
+                          Tier 2 BYOK Active · {BYOK_PRESETS[byokProvider].label} · {byokModel || "No model"}
+                        </span>
+                        <span className="text-xs text-muted" style={{ marginLeft: "0.5rem" }}>
+                          Your key is sent in a request header only. It is never logged, stored, or persisted.
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-muted" style={{ marginTop: "0.75rem" }}>
+                Public demo mode uses the free-tier cascade. <Link href="/login" style={{ color: "var(--accent-glow)" }}>Sign in</Link> to use private BYOK keys and persistent conversations.
+              </p>
+            )}
 
             <div style={{ marginTop: "1rem", display: "flex", gap: "0.75rem", alignItems: "center" }}>
               <button
@@ -831,13 +822,13 @@ export default function EnginePage() {
             {/* Savings summary */}
             <div className="savings-banner">
               <div className="savings-item">
-                <div className="savings-item__val" style={{ color: result.tokenSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)" }}>
+                <div className="savings-item__val" style={{ color: result.tokenSavingsPct === null ? "var(--text-muted)" : result.tokenSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)" }}>
                   {formatPct(result.tokenSavingsPct)}
                 </div>
                 <div className="savings-item__lbl">Token Savings</div>
               </div>
               <div className="savings-item">
-                <div className="savings-item__val" style={{ color: result.costSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)" }}>
+                <div className="savings-item__val" style={{ color: result.costSavingsPct === null ? "var(--text-muted)" : result.costSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)" }}>
                   {formatPct(result.costSavingsPct)}
                 </div>
                 <div className="savings-item__lbl">Cost Savings</div>
@@ -851,10 +842,14 @@ export default function EnginePage() {
               <div className="savings-item">
                 <div className="savings-item__val">
                   <span className={TIER_BADGE_CLASS[result.optimized.tierUsed] ?? "badge badge--slate"}>
-                    {TIER_LABELS[result.optimized.tierUsed]}
+                    {getTierLabel(result.optimized.tierUsed, result.optimized.tier0Source)}
                   </span>
                 </div>
-                <div className="savings-item__lbl">Tier Used</div>
+                <div className="savings-item__lbl">
+                  {result.optimized.tierUsed === 0 && result.optimized.tier0Source === "cache"
+                    ? "Exact-Match Cache"
+                    : "Tier Used"}
+                </div>
               </div>
             </div>
 
@@ -906,126 +901,27 @@ export default function EnginePage() {
                 </div>
               </div>
             </div>
-          </div>
-        )}
 
-        {/* ── Chart ── */}
-        {runs.length > 0 && (
-          <div className="card" style={{ marginBottom: "2rem" }}>
-            <h3 style={{ marginBottom: "1rem" }}>Token Savings vs Quality (Last 15 Runs)</h3>
-            <div style={{ height: "280px" }}>
-              <canvas ref={chartRef} />
-            </div>
-          </div>
-        )}
-
-        {/* ── Run History ── */}
-        <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1rem", flexWrap: "wrap", gap: "0.75rem" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
-              <h3 style={{ margin: 0 }}>Run History</h3>
-              <span className="badge badge--slate text-xs" style={{ fontWeight: 500 }}>
-                🔒 Private to your browser
-              </span>
-            </div>
-            <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
-              {categories.length > 0 && (
-                <select
-                  className="form-input"
-                  style={{ width: "auto", padding: "0.4rem 0.75rem", fontSize: "0.8rem" }}
-                  value={filterCategory}
-                  onChange={(e) => { setFilterCategory(e.target.value); setCurrentPage(1); }}
+            {/* Continue in Workspace CTA for authenticated users */}
+            <div style={{ marginTop: "1.25rem", display: "flex", justifyContent: "flex-end", gap: "0.75rem", flexWrap: "wrap" }}>
+              {authUser ? (
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={continuing}
+                  onClick={() => void handleContinueInWorkspace()}
                 >
-                  <option value="">All Categories</option>
-                  {categories.map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
-              )}
-              {runs.length > 0 && (
-                <>
-                  <button className="btn btn--ghost text-sm" onClick={() => handleExport("json")}>Export JSON</button>
-                  <button className="btn btn--ghost text-sm" onClick={() => handleExport("csv")}>Export CSV</button>
-                  <button
-                    className="btn btn--ghost text-sm"
-                    style={{ color: "var(--accent-danger)" }}
-                    onClick={handleClearHistory}
-                    title="Clear history from this browser"
-                  >
-                    Clear History
-                  </button>
-                </>
+                  {continuing ? "Opening Workspace..." : "Continue in Workspace →"}
+                </button>
+              ) : (
+                <Link href="/register" className="btn btn--primary">
+                  Create Account to Save &amp; Continue →
+                </Link>
               )}
             </div>
           </div>
-
-          {runs.length === 0 ? (
-            <p className="text-muted text-sm" style={{ textAlign: "center", padding: "2rem 0" }}>
-              No runs in this browser yet. Submit a prompt above to see your private history.
-            </p>
-          ) : (
-            <>
-              <div style={{ overflowX: "auto" }}>
-                <table className="runs-table">
-                  <thead>
-                    <tr>
-                      <th>Prompt</th>
-                      <th>Intent</th>
-                      <th>Tier</th>
-                      <th>Token Savings</th>
-                      <th>Cost Savings</th>
-                      <th>Quality</th>
-                      <th>Date</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {paginatedRuns.map((run) => (
-                      <tr key={run.id} className={run.degraded ? "run-row--degraded" : ""}>
-                        <td className="run-prompt-cell">{truncate(run.prompt, 60)}</td>
-                        <td><span className="badge badge--slate">{run.intentCategory}</span></td>
-                        <td><span className={TIER_BADGE_CLASS[run.tierUsed] ?? "badge badge--slate"}>{TIER_LABELS[run.tierUsed]}</span></td>
-                        <td style={{ color: run.tokenSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)", fontVariantNumeric: "tabular-nums" }}>
-                          {formatPct(run.tokenSavingsPct)}
-                        </td>
-                        <td style={{ color: run.costSavingsPct >= 0 ? "var(--accent-success)" : "var(--accent-danger)", fontVariantNumeric: "tabular-nums" }}>
-                          {formatPct(run.costSavingsPct)}
-                        </td>
-                        <td style={{ color: qualityColor(run.qualityPreservation), fontVariantNumeric: "tabular-nums" }}>
-                          {(run.qualityPreservation * 100).toFixed(1)}%
-                        </td>
-                        <td className="text-muted text-xs">{new Date(run.createdAt).toLocaleDateString()}</td>
-                        <td>
-                          <button className="btn btn--ghost text-xs" onClick={() => setInspectedRun(run)}>
-                            Inspect →
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {totalPages > 1 && (
-                <div className="pagination">
-                  <button className="btn btn--ghost text-sm" disabled={currentPage <= 1} onClick={() => setCurrentPage((p) => p - 1)}>
-                    ← Prev
-                  </button>
-                  <span className="text-muted text-sm">
-                    Page {currentPage} of {totalPages} · {filteredRuns.length} runs
-                  </span>
-                  <button className="btn btn--ghost text-sm" disabled={currentPage >= totalPages} onClick={() => setCurrentPage((p) => p + 1)}>
-                    Next →
-                  </button>
-                </div>
-              )}
-            </>
-          )}
-        </div>
+        )}
       </main>
-
-      {/* ── Inspector Modal ── */}
-      {inspectedRun && <RunInspector run={inspectedRun} onClose={() => setInspectedRun(null)} />}
     </>
   );
 }

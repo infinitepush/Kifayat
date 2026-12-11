@@ -2,7 +2,7 @@
 
 > **"Kifayat"** (*Hindi/Urdu: kifāyat — thrift, economy, efficiency*)
 
-**Kifayat** is an open-source, self-hosted proxy engine and dashboard designed to cut LLM API token consumption and costs by up to **70–80%** without sacrificing answer quality. It sits between user prompts and LLM providers, dynamically classifying intent, stripping conversational fluff, enforcing intent-specific token budgets, and routing queries through an intelligent **4-Tier Cascade** — all while proving semantic fidelity using local CPU embeddings.
+**Kifayat** is an open-source, self-hosted adaptive LLM orchestration platform, multi-user workspace, and cost-optimization engine designed to cut LLM API token consumption and estimated costs without sacrificing answer quality. It sits between user prompts and LLM providers, dynamically classifying intent and task complexity, stripping conversational fluff, enforcing intent-specific token budgets, and routing queries through an intelligent **4-Tier Cascade** — while proving semantic fidelity using local CPU embeddings (`Xenova/all-MiniLM-L6-v2`).
 
 ---
 
@@ -10,35 +10,36 @@
 
 ```mermaid
 flowchart TD
-    User([User Prompt]) --> Vercel[Vercel Frontend /engine]
-    Vercel -- Reverse Proxy /api/* --> Render[Render Node.js Backend Engine]
+    User([User]) --> Workspace["/workspace (Authenticated Multi-User App)"]
+    User --> Demo["/engine (Public Comparison Demo)"]
+    Workspace & Demo --> API["Next.js App Router API (/api/*)"]
     
     subgraph CascadeEngine [Kifayat 4-Tier Optimization Engine]
         direction TB
-        Classifier[Zero-Cost Intent Classifier & Decomposer]
-        Optimizer[Preamble Stripper & Intent Token Caps]
+        Classifier["4-Stage Intent Classifier<br/>(Regex + MiniLM IntentModel + Groq Fallback)"]
+        Complexity["Deterministic Complexity Estimator (Candidate D)"]
+        Optimizer["Preamble Stripper & Intent Token Caps"]
         
-        Classifier --> Optimizer
-        Optimizer --> Router{Confidence & Intent Router}
+        Classifier --> Complexity --> Optimizer
+        Optimizer --> Router{"Complexity & Intent Router"}
         
-        Router -->|Deterministic Math / Cache| T0[Tier 0: Safe AST & Exact Cache<br/>0 tokens · $0.0000]
-        Router -->|General / High Conf >0.65| T1[Tier 1: Fast OSS Model<br/>openai/gpt-oss-20b · Groq]
-        Router -->|Hard Intent Code/Logic or Low Conf| T2[Tier 2: BYOK / Strong Model<br/>gpt-4o-mini / User Key]
-        Router -->|API 429 / BYOK Exhausted| T3[Tier 3: OSS Fallback Safety Net<br/>openai/gpt-oss-20b · Groq]
+        Router -->|"Deterministic Math / Exact Cache"| T0["Tier 0: mathjs AST & Exact Cache<br/>0 tokens · $0.0000"]
+        Router -->|"Low Complexity / Conf >= 0.65"| T1["Tier 1: Fast OSS Model<br/>openai/gpt-oss-20b · Groq"]
+        Router -->|"High or Med+Hard / Escalated / forceTier2"| T2["Tier 2: BYOK / Custom Provider<br/>User Provider + Base URL + Model ID"]
+        Router -->|"API 429 / Tier 2 Unavailable or Failed"| T3["Tier 3: OSS Fallback Safety Net<br/>openai/gpt-oss-20b · Groq"]
     end
 
-    Render --> CascadeEngine
-    T0 & T1 & T2 & T3 --> Scorer[Local Quality Scorer<br/>all-MiniLM-L6-v2 CPU Embeddings]
-    Scorer --> LocalDB[(SQLite Local Runs)]
-    Scorer --> Response[Side-by-Side Comparison Output]
-    Response --> BrowserCache[(User Browser Cache / localStorage)]
+    API --> CascadeEngine
+    T0 & T1 & T2 & T3 --> Scorer["Local Quality Scorer<br/>all-MiniLM-L6-v2 CPU Embeddings"]
+    Scorer --> LocalDB[("SQLite via Prisma<br/>User · Conversation · Message · QueryRun")]
+    LocalDB --> Workspace
 ```
 
 ---
 
 ## 📊 Verified Performance Benchmarks
 
-All metrics below are **empirically measured** across Kifayat's standard 18-prompt benchmark evaluation suite (`benchmark-results.json`), comparing unoptimized naive baseline calls (`openai/gpt-oss-120b`) against the optimized Kifayat cascade:
+All metrics below are **empirically measured** across Kifayat's 18-prompt benchmark evaluation suite (`benchmark-results.json`), comparing unoptimized naive baseline calls (`openai/gpt-oss-120b`) against the optimized Kifayat cascade. Note that cost reductions are **estimates** derived from model token pricing tables rather than guaranteed provider billing, and runs without a valid baseline comparison (such as fast chat turns) or degraded runs report `N/A` (`savingsValid: false`) instead of fabricated savings:
 
 | Metric | Measured Result | Description |
 | :--- | :---: | :--- |
@@ -54,14 +55,14 @@ All metrics below are **empirically measured** across Kifayat's standard 18-prom
 
 Kifayat guarantees that expensive frontier models are only called when genuinely required.
 
-| Tier | Category | Target Model | Provider / Engine | Typical Latency | Cost / MTok | Intent Gating |
+| Tier | Category | Target Model | Provider / Engine | Typical Latency | Cost / MTok | Routing Gating |
 | :---: | :--- | :--- | :--- | :---: | :---: | :--- |
-| **Tier 0** | **Deterministic AST & Cache** | None (Local Engine) | `mathjs` AST Parser & LRU Cache | `< 1 ms` | **$0.000** | Pure arithmetic, unit conversions, exact cached queries. |
-| **Tier 1** | **Fast Lightweight OSS** | `openai/gpt-oss-20b` | Groq Fast-Path | `~350 ms` | ~$0.075 in / $0.30 out | Factual Q&A, sentiment, summaries (Confidence ≥ 0.65). |
-| **Tier 2** | **Frontier BYOK** | `gpt-4o-mini` / `gpt-4o` | User OpenAI / Compatible API | `~1.2 s` | BYOK billing | Code, multi-step logic, or Tier 1 low confidence. |
-| **Tier 3** | **OSS Safety Net Fallback** | `openai/gpt-oss-20b` | Groq Hosted OSS | `~450 ms` | Free Tier / Hosted | Active safety net when BYOK is absent or rate limits hit. |
+| **Tier 0** | **Deterministic AST & Cache** | None (Local Engine) | `mathjs` AST Parser & LRU Cache | `< 1 ms` | **$0.000** | Pure arithmetic & exact cached single-turn queries (cache bypassed when multi-turn context is active). |
+| **Tier 1** | **Fast Lightweight OSS** | `openai/gpt-oss-20b` | Groq Fast-Path | `~350 ms` | ~$0.075 in / $0.30 out | Low complexity, or medium non-hard intents (Confidence ≥ 0.65). |
+| **Tier 2** | **BYOK / Custom Provider** | User-selected Model ID (default `gpt-4o-mini` if pooled) | User Provider (Groq, OpenAI, OpenRouter, Custom) | `~1.2 s` | BYOK billing | High complexity, medium `code`/`reasoning`, Tier 1 low confidence, or authenticated `forceTier2` test mode. |
+| **Tier 3** | **OSS Safety Net Fallback** | `openai/gpt-oss-20b` | Groq Hosted OSS | `~450 ms` | Free Tier / Hosted | Active safety net when BYOK is absent or Tier 2 fails during normal cascade. |
 
-> **Hard Intent Skip-Ahead Rule**: For complex tasks such as **`code`** and **`reasoning`**, Kifayat intentionally skips Tier 1 and routes directly to Tier 2/3. Weak models frequently fail or hallucinate on complex code; skipping Tier 1 eliminates wasted round-trip latency and tokens.
+> **Complexity-Aware Routing & 4-Stage Classifier**: Kifayat combines a 4-stage hybrid intent classifier (Strong Regex → Confident Regex `≥ 0.75` → Embedding `IntentModel` with calibrated `0.35 / 0.40 / 0.05` thresholds → Groq fallback) with a zero-LLM deterministic complexity estimator (`Candidate D`). `low` complexity always tries Tier 1 first; `medium` complexity skips Tier 1 for hard intents (`code`, `reasoning`); `high` complexity skips Tier 1 regardless of intent. Note that Tier 1 and Tier 3 share `openai/gpt-oss-20b` by default on Groq's free tier unless a Tier 2 BYOK or pooled key is configured.
 
 ---
 
@@ -89,10 +90,32 @@ If prompt cleaning or sanitization strips a response to whitespace, Kifayat dete
 
 ---
 
-## 🔒 Privacy & BYOK Security
+## 💬 Multi-User Workspace & Public Demo
 
-- **Client-Side Isolated History**: All run records, comparison charts, and metrics shown in the dashboard are stored **exclusively in your browser's `localStorage`**. No user ever sees another user's prompt history.
-- **Zero BYOK Key Persistence**: User-provided API keys (`X-BYOK-Key`, `X-BYOK-BaseURL`) are passed ephemerally in request headers for the duration of a single execution. They are **never stored in SQLite, never written to disk, and never logged**.
+- **Authenticated Workspace (`/workspace`)**: Primary application featuring `/register` and `/login` (salted `scrypt` password hashing + HTTP-only `SameSite=Lax` JWT cookies), date-grouped persistent conversation threads (`Today`, `Yesterday`, `Previous 7 days`, `Older`), conversation search/rename/delete, bounded multi-turn context (`boundConversationContext`), per-message **Optimization Summary** cards, an expandable **Run Inspector** (showing prompt, baseline, optimized execution, provider, requested vs. provider-confirmed model, routing explanation, and savings validity), **Conversation Analytics**, and **All Runs** with filtering, sorting, click-to-message navigation, and user-scoped JSON/CSV export.
+- **Public Engine Demo (`/engine`)**: Publicly accessible naive-vs-optimized comparison playground with anonymous IP rate limiting and prompt-length caps. Private BYOK configuration and saving/continuing results into persistent `/workspace` threads (`POST /api/conversations/from-demo`) are available to signed-in users.
+
+---
+
+## 🔒 Privacy, Isolation & BYOK Security
+
+- **User-Scoped Data Isolation**: Conversations, messages, analytics, `QueryRun` history, and JSON/CSV exports are strictly scoped to the authenticated `userId` via server-side session checks and origin verification (`verifyCsrfOrigin()`).
+- **Zero BYOK Key Persistence**: Users can configure **Provider**, **API Key**, **Base URL**, and **Model ID** (with presets for Groq, OpenAI, OpenRouter, or custom OpenAI-compatible endpoints, plus an authenticated `Force Tier 2` test toggle). API keys stay in client memory and are sent ephemerally via `X-BYOK-Key`, `X-BYOK-BaseURL`, `X-BYOK-Model`, and `X-BYOK-Provider` headers — **never stored in SQLite, never written to disk, and never logged**.
+  - Example Groq Tier 2 BYOK config: Base URL `https://api.groq.com/openai/v1`, Model ID `openai/gpt-oss-120b`.
+  - Example OpenAI Tier 2 BYOK config: Base URL `https://api.openai.com/v1`, Model ID `gpt-4o-mini`.
+  - Example OpenRouter config: Base URL `https://openrouter.ai/api/v1` with your chosen model ID.
+  - *(Model availability and billing depend on your provider.)*
+- **IntentModel Privacy & Persistence**: Learned intent centroids in `data/intent-model.json` store numeric vectors and counts only — raw user prompts are never persisted, and writes use serialized atomic temp-file replacement.
+
+---
+
+## 🛠️ Tech Stack
+
+- **Framework**: Next.js 16.3.6 (App Router, Turbopack), React 19, TypeScript
+- **Database**: SQLite via Prisma (`@prisma/client` / `prisma` v6)
+- **LLM & Math**: `openai` SDK (OpenAI-compatible transport for Groq / OpenAI / OpenRouter / custom), `mathjs`
+- **Local Embeddings**: `@xenova/transformers` (`Xenova/all-MiniLM-L6-v2`, CPU)
+- **Visualization**: `chart.js`
 
 ---
 
@@ -110,19 +133,24 @@ npm install
 ```
 
 ### 2. Environment Variables
-Create a `.env.local` file in the root folder:
+Copy `.env.local.example` to `.env.local` and configure your values (keep `.env.local` private and never commit it):
 ```env
 GROQ_API_KEY=your_groq_api_key_here
 DATABASE_URL="file:./dev.db"
+JWT_SECRET="replace-with-a-32-plus-char-random-secret"
+```
+Generate a secure `JWT_SECRET` with:
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
 ### 3. Initialize Database & Run
 ```bash
+npx prisma migrate deploy
 npx prisma generate
-npx prisma migrate dev --name init
 npm run dev
 ```
-Open [http://localhost:3000](http://localhost:3000) for the landing page or [http://localhost:3000/engine](http://localhost:3000/engine) for the live engine playground.
+Open [http://localhost:3000](http://localhost:3000) for the homepage, [http://localhost:3000/engine](http://localhost:3000/engine) for the public demo, or [http://localhost:3000/workspace](http://localhost:3000/workspace) to register and use the persistent workspace.
 
 ---
 
@@ -142,14 +170,31 @@ Kifayat is designed to be deployed cleanly across split infrastructure:
 
 ---
 
-## 🧪 Benchmark Verification
+## 🧪 Verification & Limitations
 
-To run the automated 18-prompt evaluation benchmark and verify all savings figures yourself:
+Run the deterministic test suites, TypeScript check, and production build:
+
+```bash
+npx tsx scripts/test_byok_tier2.ts
+npx tsx scripts/test_task15_unified_workspace.ts
+npx tsx scripts/test_auth_workspace.ts
+npx tsx scripts/test_complexity_estimator.ts
+npx tsx scripts/test_complexity_routing.ts
+npx tsc --noEmit
+npm run build
+```
+
+To run the live 18-prompt evaluation benchmark (requires a valid `GROQ_API_KEY`):
 
 ```bash
 npm run eval
 ```
 Results will be output to console and saved to `benchmark-results.json`.
+
+**Current Limitations:**
+- Live Groq/OpenAI provider tests require user-supplied API keys; deterministic test suites use local HTTP/client mocks.
+- Rate limiting on auth and public demo routes uses an in-memory per-process store (suited to single-instance deployments).
+- Displayed cost savings are estimates based on static per-model token pricing tables.
 
 ---
 

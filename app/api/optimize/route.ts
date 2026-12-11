@@ -29,8 +29,16 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { runOptimizedPipeline, estimateCostUsd } from "@/lib/engine/pipeline";
-import { prisma } from "@/lib/db";
+import {
+  checkRateLimit,
+  getAuthenticatedUser,
+  getClientIp,
+} from "@/lib/auth";
+import { validateAndNormalizeByok } from "@/lib/engine/byok";
 import type { ByokContext } from "@/lib/engine/types";
+
+const MAX_DEMO_PROMPT_CHARS = 8000;
+const MAX_AUTH_PROMPT_CHARS = 16000;
 
 export async function POST(req: NextRequest) {
   try {
@@ -44,15 +52,58 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Extract BYOK context from headers — never log or persist these values
-    const byokKey = req.headers.get("X-BYOK-Key");
-    const byokBaseUrl = req.headers.get("X-BYOK-BaseURL");
-    const byok: ByokContext | undefined = byokKey
-      ? { apiKey: byokKey, baseUrl: byokBaseUrl ?? undefined }
-      : undefined;
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser) {
+      const ip = getClientIp(req);
+      const rl = checkRateLimit(`demo-optimize:${ip}`, 20, 60_000);
+      if (!rl.allowed) {
+        return NextResponse.json(
+          { error: "Demo rate limit exceeded. Sign in or wait a moment before trying again." },
+          { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+        );
+      }
+    }
+
+    const maxLen = authUser ? MAX_AUTH_PROMPT_CHARS : MAX_DEMO_PROMPT_CHARS;
+    if (prompt.length > maxLen) {
+      return NextResponse.json(
+        { error: `Prompt exceeds maximum length of ${maxLen} characters.` },
+        { status: 400 }
+      );
+    }
+
+    // Extract BYOK context from headers only for authenticated users — never log or persist
+    const forceTier2 = Boolean(authUser && body?.forceTier2 === true);
+    let byok: ByokContext | undefined;
+    if (authUser) {
+      const byokValidation = validateAndNormalizeByok({
+        apiKey: req.headers.get("X-BYOK-Key"),
+        baseUrl: req.headers.get("X-BYOK-BaseURL"),
+        model: req.headers.get("X-BYOK-Model"),
+        provider: req.headers.get("X-BYOK-Provider"),
+        explicitlyEnabled: forceTier2,
+      });
+      if (byokValidation.error) {
+        return NextResponse.json({ error: byokValidation.error }, { status: 400 });
+      }
+      byok = byokValidation.byok;
+    }
 
     // Run the optimized pipeline
-    const result = await runOptimizedPipeline(prompt, byok);
+    const result = await runOptimizedPipeline(prompt, byok, undefined, { forceTier2 });
+    if (forceTier2 && result.degraded) {
+      return NextResponse.json(
+        {
+          error:
+            result.errorMessage ||
+            "Tier 2 BYOK provider request failed. Verify your API key, Base URL, and Model ID.",
+          provider: result.provider,
+          requestedModel: result.requestedModel,
+          degraded: true,
+        },
+        { status: 502 }
+      );
+    }
 
     // Return response (note: we don't include the raw routingConfidence value
     // in the response — just a disclaimer note so callers know what it is)
@@ -62,6 +113,17 @@ export async function POST(req: NextRequest) {
       tokensOut: result.totalTokensOut,
       latencyMs: result.latencyMs,
       tierUsed: result.tierUsed,
+      ...(result.tier0Source ? { tier0Source: result.tier0Source } : {}),
+      ...(result.complexity ? { complexity: result.complexity } : {}),
+      ...(result.selectedModel ? { selectedModel: result.selectedModel } : {}),
+      ...(result.requestedModel ? { requestedModel: result.requestedModel } : {}),
+      ...(result.confirmedModel ? { confirmedModel: result.confirmedModel } : {}),
+      ...(result.provider ? { provider: result.provider } : {}),
+      ...(result.effectiveBaseUrl ? { effectiveBaseUrl: result.effectiveBaseUrl } : {}),
+      byokUsed: Boolean(result.byokUsed),
+      ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+      ...(result.routingReason ? { routingReason: result.routingReason } : {}),
+      cacheHit: result.tierUsed === 0 && result.tier0Source === "cache",
       intentCategory: result.intentCategory,
       wasDecomposed: result.wasDecomposed,
       subtaskCount: result.subtaskCount,

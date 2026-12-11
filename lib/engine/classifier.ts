@@ -15,7 +15,7 @@
 
 import OpenAI from "openai";
 import type { ClassificationResult, IntentCategory } from "./types";
-import { getIntentModel } from "./intentmodel";
+import { getIntentModel, type IntentModel } from "./intentmodel";
 
 // ---------------------------------------------------------------------------
 // Regex rules — ordered by specificity (most specific first)
@@ -233,16 +233,19 @@ Rules:
  *
  * Order of decision:
  * 1. STRONG regex rules (pure arithmetic, code fences, translate) — precise, free.
- * 2. Embedding intent model (semantic; also learns online from agreement).
- * 3. Regular regex rules if confident enough.
+ * 2. Confident regular regex rules (>= REGEX_CONFIDENCE_THRESHOLD = 0.75) —
+ *    deterministic keyword matches take precedence over weaker embedding guesses.
+ * 3. Embedding intent model (semantic; used when regex is < 0.75 / no match).
  * 4. ONE cheap-model call as a last resort.
  *
  * @param prompt - The user prompt to classify.
  * @param groqClient - An OpenAI-compatible client pointed at Groq.
+ * @param options - Optional dependency overrides (used by deterministic tests).
  */
 export async function classifyIntent(
   prompt: string,
-  groqClient: OpenAI
+  groqClient: OpenAI,
+  options?: { getModel?: () => Promise<IntentModel | null> }
 ): Promise<ClassificationResult> {
   if (!prompt?.trim()) {
     return { category: "general", confidence: 1.0, usedModelFallback: false };
@@ -260,9 +263,20 @@ export async function classifyIntent(
     };
   }
 
-  // 2. Embedding model (null if @xenova/transformers could not load)
+  // 2. Confident regular regex (>= 0.75) before embedding so explicit keyword
+  //    signals (e.g. sentiment, factorial) are not intercepted by embedding drift.
+  if (regexResult.confidence >= REGEX_CONFIDENCE_THRESHOLD) {
+    return {
+      category: regexResult.category,
+      confidence: regexResult.confidence,
+      usedModelFallback: false,
+      source: "regex",
+    };
+  }
+
+  // 3. Embedding model (null if @xenova/transformers could not load)
   try {
-    const model = await getIntentModel();
+    const model = await (options?.getModel ?? getIntentModel)();
     if (model) {
       const pred = await model.classify(prompt);
       if (model.isConfident(pred)) {
@@ -281,17 +295,7 @@ export async function classifyIntent(
       if (pred) model.learn(pred, false); // low fit -> may seed a discovered cluster
     }
   } catch (err) {
-    console.warn("[classifier] embedding model failed, using regex:", err);
-  }
-
-  // 3. Regex if confident
-  if (regexResult.confidence >= REGEX_CONFIDENCE_THRESHOLD) {
-    return {
-      category: regexResult.category,
-      confidence: regexResult.confidence,
-      usedModelFallback: false,
-      source: "regex",
-    };
+    console.warn("[classifier] embedding model failed, using fallback:", err);
   }
 
   // 4. Cheap-model fallback

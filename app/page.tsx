@@ -29,9 +29,14 @@ export default function HomePage() {
             </a>
           </nav>
 
-          <Link href="/engine" className="lp-nav__cta">
-            Open Engine →
-          </Link>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+            <Link href="/workspace" className="lp-nav__link">
+              Workspace
+            </Link>
+            <Link href="/engine" className="lp-nav__cta">
+              Open Engine →
+            </Link>
+          </div>
         </div>
       </header>
 
@@ -59,8 +64,14 @@ export default function HomePage() {
             </p>
 
             <div className="lp-hero__actions">
-              <Link href="/engine" className="lp-btn lp-btn--primary">
-                Try the Live Engine
+              <Link href="/workspace" className="lp-btn lp-btn--primary">
+                Open Workspace
+              </Link>
+              <Link href="/engine" className="lp-btn lp-btn--outline">
+                Try Public Demo
+              </Link>
+              <Link href="/register" className="lp-btn lp-btn--outline">
+                Create Account
               </Link>
               <a
                 href="https://github.com/infinitepush/Kifayat"
@@ -78,7 +89,7 @@ export default function HomePage() {
                 <span className="dot dot--red" />
                 <span className="dot dot--yellow" />
                 <span className="dot dot--green" />
-                <span className="lp-terminal__title">cascade · live trace</span>
+                <span className="lp-terminal__title">cascade · example demo trace</span>
               </div>
               <div className="lp-terminal__body">
                 <div className="lp-trace">
@@ -112,17 +123,17 @@ export default function HomePage() {
           <div className="lp-strip__inner">
             <div className="lp-strip__stat">
               <div className="lp-strip__num">76.6%</div>
-              <div className="lp-strip__lbl">Average Cost Reduction</div>
+              <div className="lp-strip__lbl">Example Cost Reduction (Demo)</div>
             </div>
             <div className="lp-strip__sep" />
             <div className="lp-strip__stat">
               <div className="lp-strip__num">39.8%</div>
-              <div className="lp-strip__lbl">Token Compression</div>
+              <div className="lp-strip__lbl">Example Token Compression</div>
             </div>
             <div className="lp-strip__sep" />
             <div className="lp-strip__stat">
               <div className="lp-strip__num">94.2%</div>
-              <div className="lp-strip__lbl">Semantic Fidelity</div>
+              <div className="lp-strip__lbl">Example Semantic Fidelity</div>
             </div>
             <div className="lp-strip__sep" />
             <div className="lp-strip__stat">

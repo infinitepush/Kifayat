@@ -35,9 +35,12 @@ import type {
   OptimizedPrompt,
   TierResult,
   ByokContext,
+  ComplexityResult,
+  ConversationContextMessage,
 } from "./types";
 import { scoreRoutingConfidence } from "./confidence";
 import { postProcessAnswer, estimateTokens } from "./optimizer";
+import { normalizeProviderId, sanitizeProviderError } from "./byok";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -142,12 +145,13 @@ function tryArithmeticEval(prompt: string): string | null {
 async function runTier0(
   prompt: string,
   category: IntentCategory,
-  optimized: OptimizedPrompt
+  optimized: OptimizedPrompt,
+  allowCache = true
 ): Promise<TierResult | null> {
   const start = Date.now();
 
-  // 1. Exact-match cache
-  const cached = getFromCache(optimized.userPrompt);
+  // 1. Exact-match cache (skipped when multi-turn conversation context is active)
+  const cached = allowCache ? getFromCache(optimized.userPrompt) : null;
   if (cached) {
     return {
       answer: cached.answer,
@@ -156,6 +160,9 @@ async function runTier0(
       latencyMs: Date.now() - start,
       routingConfidence: 1.0,
       tier: 0,
+      tier0Source: "cache",
+      selectedModel: "exact-match-cache",
+      routingReason: "Tier 0 exact-match cache hit",
       degraded: false,
     };
   }
@@ -171,6 +178,9 @@ async function runTier0(
         latencyMs: Date.now() - start,
         routingConfidence: 1.0,
         tier: 0,
+        tier0Source: "arithmetic",
+        selectedModel: "mathjs-ast",
+        routingReason: "Tier 0 deterministic arithmetic evaluation",
         degraded: false,
       };
     }
@@ -193,18 +203,25 @@ async function callModel(
   userPrompt: string,
   maxTokens: number,
   category: IntentCategory,
-  tierNum: 0 | 1 | 2 | 3
+  tierNum: 0 | 1 | 2 | 3,
+  historyMessages?: ConversationContextMessage[]
 ): Promise<TierResult> {
   const start = Date.now();
+
+  const messages: { role: "system" | "user" | "assistant"; content: string }[] = [
+    { role: "system", content: systemPrompt },
+    ...(historyMessages ?? []).map((m) => ({
+      role: m.role,
+      content: m.content,
+    })),
+    { role: "user", content: userPrompt },
+  ];
 
   try {
     const response = await withRetry(() =>
       client.chat.completions.create({
         model,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
+        messages,
         max_tokens: maxTokens,
         temperature: category === "code" ? 0.1 : 0.3,
       })
@@ -239,6 +256,9 @@ async function callModel(
         latencyMs: Date.now() - start,
         routingConfidence: 0,
         tier: tierNum,
+        requestedModel: model,
+        selectedModel: model,
+        errorMessage: "Provider returned an empty or malformed response.",
         degraded: true,
       };
     }
@@ -248,7 +268,10 @@ async function callModel(
     // We subtract them because they are internal chain-of-thought tokens, not
     // output tokens the user receives. Clamped so subtraction never produces
     // a nonsensical near-zero value for non-reasoning models.
-    const tokensIn = response.usage?.prompt_tokens ?? estimateTokens(systemPrompt + userPrompt);
+    const historyText = (historyMessages ?? []).map((m) => m.content).join("\n");
+    const tokensIn =
+      response.usage?.prompt_tokens ??
+      estimateTokens(systemPrompt + historyText + userPrompt);
     const rawTokensOut = response.usage?.completion_tokens ?? estimateTokens(answer);
     const reasoningTokens = Math.min(
       (response.usage as any)?.completion_tokens_details?.reasoning_tokens ?? 0,
@@ -261,10 +284,15 @@ async function callModel(
 
     const confidence = scoreRoutingConfidence(answer, category);
 
-    // Cache successful responses
-    if (confidence >= CONFIDENCE_THRESHOLD) {
+    // Cache successful responses (only for single-turn context-free prompts)
+    if (confidence >= CONFIDENCE_THRESHOLD && (!historyMessages || historyMessages.length === 0)) {
       setCache(userPrompt, answer, category);
     }
+
+    const confirmedModel =
+      typeof response.model === "string" && response.model.trim()
+        ? response.model.trim()
+        : undefined;
 
     return {
       answer,
@@ -273,10 +301,14 @@ async function callModel(
       latencyMs: Date.now() - start,
       routingConfidence: confidence,
       tier: tierNum,
+      requestedModel: model,
+      confirmedModel,
+      selectedModel: confirmedModel ?? model,
       degraded: false,
     };
   } catch (err: any) {
-    console.error(`[cascade] Tier ${tierNum} model call failed:`, err?.message || err);
+    const safeError = sanitizeProviderError(err);
+    console.error(`[cascade] Tier ${tierNum} model call failed:`, safeError);
 
     // ── Groq failed_generation recovery ─────────────────────────────────────
     // Groq's proxy sometimes returns 400 "Tool choice is none, but model called a tool"
@@ -307,6 +339,8 @@ async function callModel(
             latencyMs: Date.now() - start,
             routingConfidence: confidence,
             tier: tierNum,
+            requestedModel: model,
+            selectedModel: model,
             degraded: false,
           };
         }
@@ -321,6 +355,9 @@ async function callModel(
       latencyMs: Date.now() - start,
       routingConfidence: 0,
       tier: tierNum,
+      requestedModel: model,
+      selectedModel: model,
+      errorMessage: safeError,
       degraded: true,
     };
   }
@@ -337,30 +374,131 @@ function responseTokensInFallback(err: any, sysPrompt: string, userPrompt: strin
 export interface CascadeInput {
   optimizedPrompt: OptimizedPrompt;
   category: IntentCategory;
+  complexity?: ComplexityResult;
+  conversationContext?: ConversationContextMessage[];
   byok?: ByokContext;
+  forceTier2?: boolean;
   groqClient: OpenAI;
   tier2Client?: OpenAI; // pooled Tier 2 client (if no BYOK)
+  tier2ClientOverride?: OpenAI; // injected client for deterministic tests
 }
 
 /**
  * Run the full cascade for a single subtask.
  *
  * Tries tiers in order (0 → 1 → 2 → 3), escalating on low confidence.
+ * Uses complexity-aware routing (high, or medium+hard-intent, skips Tier 1;
+ * low complexity always tries Tier 1 first).
  * Always returns a well-formed result — never throws.
  */
 export async function runCascade(input: CascadeInput): Promise<TierResult> {
-  const { optimizedPrompt, category, byok, groqClient } = input;
+  const {
+    optimizedPrompt,
+    category,
+    complexity,
+    conversationContext,
+    byok,
+    forceTier2,
+    groqClient,
+  } = input;
   const { userPrompt, systemPrompt, maxTokens } = optimizedPrompt;
+  const hasHistory = Boolean(conversationContext && conversationContext.length > 0);
+
+  let tier2Client: OpenAI | null = null;
+  if (input.tier2ClientOverride) {
+    tier2Client = input.tier2ClientOverride;
+  } else if (byok?.apiKey) {
+    tier2Client = new OpenAI({
+      apiKey: byok.apiKey,
+      baseURL: byok.baseUrl ?? "https://api.openai.com/v1",
+    });
+  } else if (input.tier2Client) {
+    tier2Client = input.tier2Client;
+  }
+
+  const tier2Model = byok?.model?.trim() || TIER2_MODEL;
+  const tier2Provider = byok?.apiKey
+    ? normalizeProviderId(byok.provider, byok.baseUrl)
+    : input.tier2Client
+    ? "openai"
+    : undefined;
+  const tier2BaseUrl = byok?.apiKey
+    ? byok.baseUrl ?? "https://api.openai.com/v1"
+    : input.tier2Client
+    ? "https://api.openai.com/v1"
+    : undefined;
+
+  // Explicit Tier 2 BYOK testing route (authenticated override)
+  if (forceTier2) {
+    if (!tier2Client) {
+      return {
+        answer: "",
+        tokensIn: 0,
+        tokensOut: 0,
+        latencyMs: 0,
+        routingConfidence: 0,
+        tier: 2,
+        requestedModel: tier2Model,
+        selectedModel: tier2Model,
+        provider: tier2Provider,
+        effectiveBaseUrl: tier2BaseUrl,
+        byokUsed: Boolean(byok?.apiKey),
+        errorMessage: "Tier 2 BYOK configuration is required when forceTier2 is enabled.",
+        routingReason: "Explicit Tier 2 BYOK test rejected (missing Tier 2 client)",
+        degraded: true,
+      };
+    }
+
+    const tier2 = await callModel(
+      tier2Client,
+      tier2Model,
+      systemPrompt,
+      userPrompt,
+      maxTokens,
+      category,
+      2,
+      conversationContext
+    );
+
+    if (!tier2.degraded) {
+      return {
+        ...tier2,
+        provider: tier2Provider,
+        effectiveBaseUrl: tier2BaseUrl,
+        byokUsed: Boolean(byok?.apiKey),
+        routingReason: "BYOK / Explicit Tier 2 route",
+      };
+    }
+
+    return {
+      ...tier2,
+      tier: 2,
+      provider: tier2Provider,
+      effectiveBaseUrl: tier2BaseUrl,
+      byokUsed: Boolean(byok?.apiKey),
+      routingReason: `Explicit Tier 2 BYOK (${tier2Model}) failed: ${tier2.errorMessage ?? "unknown error"}`,
+      degraded: true,
+    };
+  }
 
   // ── Tier 0: Free heuristics ──────────────────────────────────────────────
-  const tier0 = await runTier0(userPrompt, category, optimizedPrompt);
-  if (tier0) return tier0;
+  const tier0 = await runTier0(userPrompt, category, optimizedPrompt, !hasHistory);
+  if (tier0) return { ...tier0, byokUsed: false };
 
-  // Skip Tier 1 for "hard" intents — go straight to Tier 2
+  // Complexity-aware Tier 1 skip policy (Task 12 approved):
+  //   - low complexity: always try Tier 1 (even for code/reasoning)
+  //   - medium complexity: skip Tier 1 only for HARD_INTENTS (code/reasoning)
+  //   - high complexity: skip Tier 1 regardless of intent
+  //   - fallback when complexity not provided: legacy HARD_INTENTS check
   const isHardIntent = HARD_INTENTS.includes(category);
+  const skipTier1 = complexity
+    ? complexity.level === "high" || (complexity.level === "medium" && isHardIntent)
+    : isHardIntent;
+
+  let tier1Escalated = false;
 
   // ── Tier 1: Cheap model ──────────────────────────────────────────────────
-  if (!isHardIntent) {
+  if (!skipTier1) {
     const tier1 = await callModel(
       groqClient,
       TIER1_MODEL,
@@ -368,43 +506,62 @@ export async function runCascade(input: CascadeInput): Promise<TierResult> {
       userPrompt,
       maxTokens,
       category,
-      1
+      1,
+      conversationContext
     );
 
     if (tier1.routingConfidence >= CONFIDENCE_THRESHOLD && !tier1.degraded) {
-      return tier1;
+      return {
+        ...tier1,
+        provider: "groq",
+        effectiveBaseUrl: "https://api.groq.com/openai/v1",
+        byokUsed: false,
+        routingReason: complexity
+          ? `Complexity ${complexity.level} (${complexity.score.toFixed(2)}) routed to Tier 1`
+          : "Tier 1 cleared confidence threshold",
+      };
     }
 
-    // Low confidence — escalate, but remember Tier 1 as fallback
-    // (If Tier 2 and 3 both fail, we return the best of what we have)
+    tier1Escalated = true;
+    // Low confidence — escalate to Tier 2/3
   }
 
   // ── Tier 2: Stronger model (BYOK or pooled key) ──────────────────────────
-  let tier2Client: OpenAI | null = null;
+  let tier2Failed = false;
+  let tier2Error: string | undefined;
 
-  if (byok?.apiKey) {
-    // User provided their own key — use it
-    tier2Client = new OpenAI({
-      apiKey: byok.apiKey,
-      baseURL: byok.baseUrl ?? "https://api.openai.com/v1",
-    });
-  } else if (input.tier2Client) {
-    // Pooled Tier 2 client (server-side key)
-    tier2Client = input.tier2Client;
-  }
+  const skipReason = complexity
+    ? complexity.level === "high"
+      ? `High complexity (${complexity.score.toFixed(2)}) skipped Tier 1`
+      : `Medium ${category} (${complexity.score.toFixed(2)}) skipped Tier 1`
+    : `Hard intent (${category}) skipped Tier 1`;
 
   if (tier2Client) {
     const tier2 = await callModel(
       tier2Client,
-      TIER2_MODEL,
+      tier2Model,
       systemPrompt,
       userPrompt,
       maxTokens,
       category,
-      2
+      2,
+      conversationContext
     );
 
-    if (!tier2.degraded) return tier2;
+    if (!tier2.degraded) {
+      const byokTag = byok?.apiKey ? " (BYOK)" : "";
+      return {
+        ...tier2,
+        provider: tier2Provider,
+        effectiveBaseUrl: tier2BaseUrl,
+        byokUsed: Boolean(byok?.apiKey),
+        routingReason: tier1Escalated
+          ? `Tier 1 escalated on low confidence → Tier 2${byokTag}`
+          : `${skipReason} → Tier 2${byokTag}`,
+      };
+    }
+    tier2Failed = true;
+    tier2Error = tier2.errorMessage;
   }
 
   // ── Tier 3: Free OSS fallback ─────────────────────────────────────────────
@@ -422,9 +579,23 @@ export async function runCascade(input: CascadeInput): Promise<TierResult> {
     userPrompt,
     Math.min(maxTokens, 8192), // honour intent budget; 8192 = Groq model context limit
     category,
-    3
+    3,
+    conversationContext
   );
 
-  return tier3;
+  const fallbackCause = tier2Failed
+    ? `Tier 2 failed${byok?.apiKey ? ` (BYOK ${tier2Model})` : ""}${tier2Error ? ` — ${tier2Error}` : ""} → Tier 3 fallback`
+    : tier1Escalated
+    ? "Tier 1 escalated (no Tier 2 key) → Tier 3 fallback"
+    : `${skipReason} (no Tier 2 key) → Tier 3 fallback`;
+
+  return {
+    ...tier3,
+    provider: "groq",
+    effectiveBaseUrl: "https://api.groq.com/openai/v1",
+    byokUsed: false,
+    ...(tier2Error && !tier3.errorMessage ? { errorMessage: tier2Error } : {}),
+    routingReason: fallbackCause,
+  };
 }
 

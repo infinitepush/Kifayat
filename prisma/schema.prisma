@@ -11,19 +11,79 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String?
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  conversations Conversation[]
+  queryRuns     QueryRun[]
+}
+
+model Conversation {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  messages  Message[]
+  queryRuns QueryRun[]
+
+  @@index([userId, updatedAt])
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role           String
+  content        String
+  queryRunId     String?
+  queryRun       QueryRun?    @relation(fields: [queryRunId], references: [id], onDelete: SetNull)
+
+  tierUsed        Int?
+  tier0Source     String?
+  intentCategory  String?
+  complexityLevel String?
+  complexityScore Float?
+  selectedModel   String?
+  routingReason   String?
+  degraded        Boolean?
+  tokensIn        Int?
+  tokensOut       Int?
+  costUsd         Float?
+  latencyMs       Int?
+  createdAt       DateTime @default(now())
+
+  @@index([conversationId, createdAt])
+  @@index([queryRunId])
+}
+
 model QueryRun {
   id        String   @id @default(cuid())
   createdAt DateTime @default(now())
+
+  userId         String?
+  user           User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  messageId      String?       @unique
 
   // The original user prompt (possibly compound)
   prompt String
 
   // Naive (unoptimized) run: direct call to the strong model, no optimization
-  naiveTokensIn   Int
-  naiveTokensOut  Int
-  naiveCostUsd    Float
-  naiveLatencyMs  Int
-  naiveAnswer     String
+  naiveModel     String?
+  naiveTokensIn  Int
+  naiveTokensOut Int
+  naiveCostUsd   Float
+  naiveLatencyMs Int
+  naiveAnswer    String
 
   // Optimized run: full pipeline (decompose → classify → optimize → cascade → reassemble)
   optimizedTokensIn   Int
@@ -33,20 +93,38 @@ model QueryRun {
   optimizedAnswer     String
 
   // Engine internals (what the cascade decided)
-  tierUsed       Int    // 0=heuristic, 1=cheap, 2=strong/BYOK, 3=free fallback
-  intentCategory String // e.g. "math", "code", "summarization", "general", etc.
-  wasDecomposed  Boolean
-  subtaskCount   Int     @default(1)
-  degraded       Boolean @default(false) // true if no tier cleared confidence threshold
+  tierUsed         Int     // 0=heuristic, 1=cheap, 2=strong/BYOK, 3=free fallback
+  tier0Source      String?
+  intentCategory   String  // e.g. "math", "code", "summarization", "general", etc.
+  complexityLevel  String?
+  complexityScore  Float?
+  selectedModel    String?
+  requestedModel   String?
+  confirmedModel   String?
+  provider         String?
+  effectiveBaseUrl String?
+  byokUsed         Boolean @default(false)
+  errorMessage     String?
+  routingReason    String?
+  wasDecomposed    Boolean
+  subtaskCount     Int     @default(1)
+  degraded         Boolean @default(false) // true if no tier cleared confidence threshold
 
   // Scoring
   // IMPORTANT: routingConfidence is a heuristic routing signal, NOT a validated
   // accuracy measure. It is stored for debugging only and NOT shown on the dashboard.
   // See PROJECT_MEMORY.md — "Dual scoring system" decision.
-  routingConfidence   Float // 0–1, internal cascade heuristic
-  qualityPreservation Float // 0–1, cosine similarity of embeddings (shown on dashboard)
+  routingConfidence    Float // 0–1, internal cascade heuristic
+  qualityPreservation  Float // 0–1, cosine similarity of embeddings (shown on dashboard)
+  savingsValid         Boolean @default(false)
+  savingsInvalidReason String?
 
   // Summary stats (derived, stored for fast dashboard aggregation queries)
   tokenSavingsPct Float // (naive - optimized) / naive * 100
   costSavingsPct  Float // (naiveCostUsd - optimizedCostUsd) / naiveCostUsd * 100
+
+  messages Message[]
+
+  @@index([userId, createdAt])
+  @@index([conversationId, createdAt])
 }

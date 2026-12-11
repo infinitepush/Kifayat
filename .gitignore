@@ -13,9 +13,14 @@ models/
 # SQLite Database & Prisma local state
 dev.db
 dev.db-journal
+dev.db-wal
+dev.db-shm
 *.db
 *.db-journal
-/prisma/*.db
+*.db-wal
+*.db-shm
+*.db.pre_*
+/prisma/*.db*
 
 # Environment variables & secrets (NEVER COMMIT)
 .env

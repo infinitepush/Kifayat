@@ -1,25 +1,37 @@
 /**
  * GET /api/runs/export
  *
- * Exports all run history as JSON or CSV.
- *
- * Query params:
- *   format=json  (default) | csv
- *   category=    (optional filter by intentCategory)
- *
- * Returns the full run dataset (no pagination limit) as a downloadable file.
+ * Exports authenticated user's run history as JSON or CSV.
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
+import { getAuthenticatedUser } from "@/lib/auth";
 
 export async function GET(req: NextRequest) {
   try {
+    const user = await getAuthenticatedUser(req);
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
     const { searchParams } = new URL(req.url);
     const format = searchParams.get("format") ?? "json";
-    const category = searchParams.get("category") ?? undefined;
+    const category = searchParams.get("category")?.trim() || undefined;
+    const tierParam = searchParams.get("tier")?.trim();
+    const complexity = searchParams.get("complexity")?.trim() || undefined;
+    const q = searchParams.get("q")?.trim() || undefined;
 
-    const where = category ? { intentCategory: category } : {};
+    const where: Prisma.QueryRunWhereInput = {
+      userId: user.id,
+      ...(category ? { intentCategory: category } : {}),
+      ...(tierParam !== undefined && tierParam !== "" && !Number.isNaN(Number(tierParam))
+        ? { tierUsed: Number(tierParam) }
+        : {}),
+      ...(complexity ? { complexityLevel: complexity } : {}),
+      ...(q ? { prompt: { contains: q } } : {}),
+    };
 
     const runs = await prisma.queryRun.findMany({
       where,
@@ -27,7 +39,10 @@ export async function GET(req: NextRequest) {
       select: {
         id: true,
         createdAt: true,
+        conversationId: true,
+        messageId: true,
         prompt: true,
+        naiveModel: true,
         naiveTokensIn: true,
         naiveTokensOut: true,
         naiveCostUsd: true,
@@ -39,7 +54,12 @@ export async function GET(req: NextRequest) {
         optimizedLatencyMs: true,
         optimizedAnswer: true,
         tierUsed: true,
+        tier0Source: true,
         intentCategory: true,
+        complexityLevel: true,
+        complexityScore: true,
+        selectedModel: true,
+        routingReason: true,
         wasDecomposed: true,
         subtaskCount: true,
         degraded: true,
@@ -47,6 +67,8 @@ export async function GET(req: NextRequest) {
         qualityPreservation: true,
         tokenSavingsPct: true,
         costSavingsPct: true,
+        savingsValid: true,
+        savingsInvalidReason: true,
       },
     });
 
@@ -54,12 +76,13 @@ export async function GET(req: NextRequest) {
       const headers = [
         "id",
         "createdAt",
+        "conversationId",
+        "messageId",
         "prompt",
         "intentCategory",
+        "complexityLevel",
         "tierUsed",
-        "wasDecomposed",
-        "subtaskCount",
-        "degraded",
+        "selectedModel",
         "naiveTokensIn",
         "naiveTokensOut",
         "naiveCostUsd",
@@ -71,10 +94,11 @@ export async function GET(req: NextRequest) {
         "tokenSavingsPct",
         "costSavingsPct",
         "qualityPreservation",
-        "routingConfidence",
+        "savingsValid",
+        "degraded",
       ];
 
-      const escapeCsv = (val: unknown): string => {
+      const escapeCsv = (val: unknown) => {
         const str = String(val ?? "");
         if (str.includes(",") || str.includes('"') || str.includes("\n")) {
           return `"${str.replace(/"/g, '""')}"`;
@@ -82,29 +106,28 @@ export async function GET(req: NextRequest) {
         return str;
       };
 
-      const rows = runs.map((run) =>
+      const rows = runs.map((r) =>
         headers
-          .map((h) => escapeCsv(run[h as keyof typeof run]))
+          .map((h) => escapeCsv(r[h as keyof typeof r]))
           .join(",")
       );
 
-      const csv = [headers.join(","), ...rows].join("\n");
+      const csvContent = [headers.join(","), ...rows].join("\n");
 
-      return new NextResponse(csv, {
+      return new NextResponse(csvContent, {
         status: 200,
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="kifayat-runs-${Date.now()}.csv"`,
+          "Content-Disposition": `attachment; filename="kifayat-runs-${new Date().toISOString().slice(0, 10)}.csv"`,
         },
       });
     }
 
-    // Default: JSON
     return new NextResponse(JSON.stringify(runs, null, 2), {
       status: 200,
       headers: {
-        "Content-Type": "application/json",
-        "Content-Disposition": `attachment; filename="kifayat-runs-${Date.now()}.json"`,
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="kifayat-runs-${new Date().toISOString().slice(0, 10)}.json"`,
       },
     });
   } catch (err) {
