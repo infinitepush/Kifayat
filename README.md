@@ -242,7 +242,7 @@ Kifayat/
 
 ---
 
-## 🧪 Verification & Limitations
+## 🧪 Verification 
 
 Run the deterministic test suites, TypeScript check, and production build:
 
